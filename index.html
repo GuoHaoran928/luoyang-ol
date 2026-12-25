@@ -1330,7 +1330,7 @@ function tri(A,a,b,c,ua,ub,uc,k,want){
   for(let i=0;i<3;i++){A.n.push(nx,ny,nz);A.c.push(k.r,k.g,k.b);}
 }
 const quad=(A,a,b,c,d,ua,ub,uc,ud,k,want)=>{if(!A)return;tri(A,a,b,c,ua,ub,uc,k,want);tri(A,a,c,d,ua,uc,ud,k,want);};
-function accGeo(A){const g=new THREE.BufferGeometry();for(const[n,a,s]of[['position',A.p,3],['normal',A.n,3],['uv',A.u,2],['color',A.c,3]])g.setAttribute(n,new THREE.Float32BufferAttribute(a,s));return g;}
+function accGeo(A){const g=new THREE.BufferGeometry();for(const[n,a,s]of[['position',A.p,3],['normal',A.n,3],['uv',A.u,2],['color',A.c,3]])g.setAttribute(n,new THREE.Float32BufferAttribute(a,s));if(A.s)g.setAttribute('aShore',new THREE.Float32BufferAttribute(A.s,4));return g;}
 /* 分块懒生成：平面、标线、建筑都只登记“怎么画”，按相机距离逐块生成，走远即释放几何。
    KIND：[格子边长, 可见半径（桌面）, 可见半径（移动 / 软件渲染）]，单位米；超出半径 1.25 倍 + 40m 才释放，避免边界来回重建。
    同一栋楼分两档：墙体与屋面在 big（占地 >420㎡ 或高 >12m）/ small，檐口勒脚等线脚在 trim，近处才有。 */
@@ -1534,7 +1534,7 @@ function cityMaterials(){
   CM.walk=flat(M.plaza,{},{macro:.26,rough:.3});CM.pave=flat(M.plaza,{},{macro:.28,rough:.3});CM.sett=flat(M.sett,{},{macro:.3,rough:.35});
   CM.asphalt=flat(M.stone,{roughness:.78},{macro:.24,rough:.3});CM.mark=flat(M.stone,{roughness:.6,normalMap:null},{macro:.3});
   const[c,x]=cv(256);x.fillStyle='#808080';x.fillRect(0,0,256,256);blotch(x,256,256,90,.3,8,34,'0,0,0','255,255,255');
-  CM.water=std({normalMap:normalOf(c,1.1,9),normalScale:NS(.35),roughness:.14,depthTest:false,depthWrite:false},{macro:.12,rough:.06});
+  CM.water=wtMat(std({normalMap:normalOf(c,1.1,9),normalScale:NS(.35),roughness:.14,depthTest:false,depthWrite:false},{macro:.12,rough:.06})); // 近岸渐变与泡沫见 water.js
   CM.sq=flat(M.plaza,{},{macro:.24,rough:.3});modernMaterials();
   const post=new THREE.SphereGeometry(1,8,5);CM.stud=capture(()=>add(M.gold,post,I,C.gold));CM.dougong=dougongGeo();
 }
@@ -1553,8 +1553,8 @@ function buildFlats(){
     fill(acc('flat','green',(b[0]+b[2])/2,(b[1]+b[3])/2),r,kol(/广场|博物馆/.test(g.n)?'#a89a80':'#6f7d4c'));});}
   // 水系：闭合者用真实轮廓；仅有中心线者按名义宽度成带（宽度为估算）
   for(const w of BAKED.water)job('flat',bboxOf(w.p),()=>{const k=kol('#46666a');
-    if(isClosed(w.p)){const r=ringOf(w.p),b=bboxOf(r),e=(b[0]+b[2])/2,n=(b[1]+b[3])/2;fill(acc('flat','water',e,n),r,k);strip(acc('flat','walk',e,n),r,-.2,1.1,kol('#a99d8a'),true);return;}
-    const W=riverW(w);let run=[];const cut=()=>{if(run.length>1){const m=run[run.length>>1];for(const q of openRuns(run))strip(acc('flat','water',m[0],m[1]),q,-W/2,W/2,k);}run=[];};
+    if(isClosed(w.p)){const r=ringOf(w.p),b=bboxOf(r),e=(b[0]+b[2])/2,n=(b[1]+b[3])/2;wtFill(acc('flat','water',e,n),w,r,k);strip(acc('flat','walk',e,n),r,-.2,1.1,kol('#a99d8a'),true);return;}
+    const W=riverW(w);let run=[];const cut=()=>{if(run.length>1){const m=run[run.length>>1];for(const q of openRuns(run))wtStrip(acc('flat','water',m[0],m[1]),w,q,W,k);}run=[];};
     for(const p of w.p){if(p[0]>-12000&&p[0]<5300&&p[1]>-12000&&p[1]<2500)run.push(p);else cut();}cut();});
   luolongFlats();longmenFlats();quanshunFlats();zhengdaFlats();
   // 道路
@@ -1999,6 +1999,75 @@ const CITY_STAGES=[
 ];
 /* 首帧之后的补建：老城灯街与飞檐金边、中轴北段、王城公园（无传送，远离起点） */
 const LATE_STAGES=[['远景 · 老城灯街',buildOldStreet],['远景 · 洛邑水巷',buildWaterLanes],['远景 · 中轴北段',buildAxis],['远景 · 王城公园',buildPark],['远景 · 天子驾六展陈',buildTianziHall],['远景 · 解放路商场',buildMalls],['远景 · 地铁站口',buildMetro],['远景 · 洛阳站',buildStation],['远景 · 牡丹广场绿带',buildMudanBelt],['远景 · 万达广场',buildWanda],['远景 · 上海市场街心',buildWenhua],['远景 · 开元湖商圈',buildLakeMalls],['远景 · 洛阳电视塔',buildTVTower],['远景 · 洛龙高架',buildViaduct],['远景 · 洛河桥面',buildRiverDecks],['远景 · 龙门站送客高架',buildLmRamps],['远景 · 龙门站北广场',buildLmSquare],['远景 · 龙门铁路',buildLmRails]];
+
+/* ───────────────────────── 7.45 水面近岸渐变与岸线泡沫（water.js，TASK51） ─────────────────────────
+   · 不改水面轮廓：闭合水面仍是真实轮廓的同一组三角，只在轮廓内侧沿岸叠一圈窄带；只有中心线的水带仍是原来的名义宽度，只加几列顶点。
+   · 每个顶点带 aShore=(离岸米数, 强度, 流向x, 流向z)，着色器据此画浅滩色过渡与岸线泡沫。没有新增材质、绘制批次或全屏 pass。
+   · 岸线只认“水与陆地的交界”：两块水面相接处、水带伸进真实轮廓里的边都不算岸，免得河心出现一道泡沫。
+   · 强度 k：洛河 1、开元湖等大水面与瀍河 .7、护城河 / 水渠 / 小池 .4；过渡带宽 = 2.5 + 6.5k 米。流向取 OSM 水道的画线方向（惯例为顺流），湖池不流，只轻微涨落。
+     颜色、带宽、流速都是美术设定，不是水文实测。 */
+const WT={run:40,band:k=>2.5+6.5*k,open:null,segs:new Map()};
+const WT_GLSL=`
+vec4 wtShade(vec3 c,vec4 s,vec2 p,float t,float fw){
+ float b=2.5+6.5*s.y,wob=ytN(p*.33)*.6+ytN(p*1.1+3.)*.4;
+ float d=s.x+(wob-.5)*1.6*s.y*(1.-smoothstep(b*.5,b,s.x));
+ float near=1.-smoothstep(0.,b,d);
+ c=mix(c*.92,vec3(.262,.300,.214),near*near*.58);
+ float a=fract(t*.08),e=fract(t*.08+.5);
+ float n=mix(ytN((p-s.zw*e*12.5)*1.6+17.),ytN((p-s.zw*a*12.5)*1.6),1.-abs(2.*a-1.));
+ float lip=.75+.75*n+.16*sin(t*.6+wob*9.);
+ float f=(1.-smoothstep(lip,lip+.5,s.x))*smoothstep(.18,.52,n)*.9;
+ f+=(1.-smoothstep(0.,.36,abs(s.x-2.4-n*.9)))*smoothstep(.5,.78,n)*.42;
+ f=min(f,1.)*mix(.35,1.,s.y)*(1.-smoothstep(.5,2.2,fw))*step(.01,s.y);
+ return vec4(mix(c,vec3(.72,.75,.70),f*.7),f);
+}
+`;
+function wtMat(m){
+  const f=m.onBeforeCompile,key=m.customProgramCacheKey();
+  m.onBeforeCompile=s=>{f(s);s.uniforms.uWtT=U.time;
+    s.vertexShader='attribute vec4 aShore;\nvarying vec4 vSh;\n'+s.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\n vSh=aShore;');
+    s.fragmentShader='varying vec4 vSh;\nuniform float uWtT;\n'+s.fragmentShader.replace('void main() {',()=>WT_GLSL+'void main() {')
+      .replace('#include <roughnessmap_fragment>',()=>' vec4 wtC=wtShade(diffuseColor.rgb,vSh,vYW.xz,uWtT,fwidth(vSh.x));\n diffuseColor.rgb=wtC.rgb;\n#include <roughnessmap_fragment>')
+      .replace('#include <normal_fragment_begin>',()=>' roughnessFactor=mix(roughnessFactor,.78,wtC.a);\n#include <normal_fragment_begin>');};
+  m.customProgramCacheKey=()=>key+'|wt51';return m;}
+
+/* ── 哪里是水 ── 与 fish.js 的 fiWet 同口径；skip 为当前这条水带自己 */
+const wtOpen=()=>WT.open??=BAKED.water.filter(w=>!isClosed(w.p)).map(w=>({w,h:riverW(w)/2,b:bboxOf(w.p)}));
+const wtBand=(e,n,skip)=>wtOpen().some(o=>o.w!==skip&&e>o.b[0]-o.h&&e<o.b[2]+o.h&&n>o.b[1]-o.h&&n<o.b[3]+o.h&&o.w.p.some((q,i)=>i&&onSeg(e,n,o.w.p[i-1],q).d<o.h));
+const wtWet=(e,n,skip)=>inWater(e,n)||wtBand(e,n,skip);
+
+/* 闭合水面的岸线信息：逐段判定外侧是不是水，备好离岸距离查询；每个轮廓只算一次 */
+function wtShore(w,r){let S=WT.segs.get(w);if(S)return S;
+  const luo=BAKED.water.filter(o=>o.n==='洛河'&&!isClosed(o.p)).flatMap(o=>o.p.slice(1).map((q,i)=>[o.p[i],q])),river=luo.some(([a,b])=>inRing(r,(a[0]+b[0])/2,(a[1]+b[1])/2)),k=river?1:abs(ringArea(r))>=9000?.7:.4,B=WT.band(k),grid=new Map(),runs=[];
+  const put=s=>{for(let i=floor(min(s[0][0],s[1][0])/B);i<=floor(max(s[0][0],s[1][0])/B);i++)for(let j=floor(min(s[0][1],s[1][1])/B);j<=floor(max(s[0][1],s[1][1])/B);j++){const q=sk(i,j);let l=grid.get(q);if(!l)grid.set(q,l=[]);l.push(s);}};
+  r.forEach((a,i)=>{const b=r[(i+1)%r.length],L=hypot(b[0]-a[0],b[1]-a[1]);if(L<1e-6)return;const n=ceil(L/8),at=t=>[lerp(a[0],b[0],t),lerp(a[1],b[1],t)];let from=-1;
+    for(let j=0;j<=n;j++){const m=j<n&&at((j+.5)/n),dry=m&&!wtWet(m[0]+(b[1]-a[1])/L*.8,m[1]+(a[0]-b[0])/L*.8);if(dry&&from<0)from=j;if(!dry&&from>=0){put([at(from/n),at(j/n)]);runs.push({i,L,a:from/n,b:j/n});from=-1;}}});
+  const near=(e,n)=>{let d=B;const I0=floor(e/B),J0=floor(n/B);for(let i=-1;i<2;i++)for(let j=-1;j<2;j++)for(const s of grid.get(sk(I0+i,J0+j))||[])d=min(d,onSeg(e,n,s[0],s[1]).d);return d;}; // 超出过渡带即封顶
+  const fl=(e,n)=>{if(!river)return[0,0];let d=1e9,o=null;for(const[a,b]of luo){const q=onSeg(e,n,a,b);if(q.d<d){d=q.d;o=q;}}const l=hypot(o.dx,o.dy)||1;return[o.dx/l*.35,-o.dy/l*.35];};
+  WT.segs.set(w,S={k,B,near,fl,runs,band:null});return S;}
+/* 平放三角：先摆成朝上的绕序，累加器就不会再换点，aShore 才对得上 */
+function wtTri(A,P,k){let[a,b,c]=P;const s=(b.p[0]-a.p[0])*(c.p[1]-a.p[1])-(b.p[1]-a.p[1])*(c.p[0]-a.p[0]);if(s<0)[b,c]=[c,b];const n=A.p.length,V3=v=>[v.p[0],0,-v.p[1]],U2=v=>[v.p[0],-v.p[1]];
+  tri(A,V3(a),V3(b),V3(c),U2(a),U2(b),U2(c),k,UP);if(A.p.length>n)(A.s??=[]).push(...a.s,...b.s,...c.s);}
+/* 闭合水面：底面就是原来那组三角（离岸值封顶）；再沿岸线在轮廓内侧叠一圈窄带，同一网格里后画，外沿即轮廓、内沿与底面同色。
+   窄处与尖角按实际离岸距离收窄；岸线中断处（与别的水面相接）在一段内淡出。窄带每个轮廓只算一次，重建时直接取用 */
+function wtRim(w,r){const S=wtShore(w,r);if(S.band)return S.band;const{B,k}=S,m=miters(r,true),out=S.band=[];
+  const edge=o=>{const a=r[o.i],b=r[(o.i+1)%r.length];return t=>{const c=t<=0?m[o.i]:t>=1?m[(o.i+1)%r.length]:[(b[1]-a[1])/o.L,(a[0]-b[0])/o.L],e=lerp(a[0],b[0],t),n=lerp(a[1],b[1],t),f=S.fl(e,n);let q=null,d=0;
+    for(const u of[1,.75,.5,.3,.15]){const x=e-c[0]*B*u,y=n-c[1]*B*u;if(inRing(r,x,y)&&(d=S.near(x,y))>=B*u*.85){q=[x,y];break;}}
+    return{o:{p:[e,n],s:[0,k,...f]},i:q&&{p:q,s:[d,k,...f]}};};};
+  const joins=(t,i)=>S.runs.some(o=>t<=0?o.i===(i+r.length-1)%r.length&&o.b>=1:o.i===(i+1)%r.length&&o.a<=0);
+  for(const o of S.runs){const at=edge(o),len=(o.b-o.a)*o.L,T_=[o.a,o.b],c=B/o.L;if(len>B*2.5){T_.push(o.a+c,o.b-c);const n=ceil((len-2*B)/60);for(let j=1;j<n;j++)T_.push(lerp(o.a+c,o.b-c,j/n));}
+    T_.sort((a,b)=>a-b);const V_=T_.map(at),end=(v,t)=>{if((t<=0||t>=1)&&joins(t,o.i))return;v.o.s[0]=B;if(v.i)v.i.s[0]=B;};end(V_[0],o.a);end(V_.at(-1),o.b);
+    for(let j=1;j<V_.length;j++){const a=V_[j-1],b=V_[j];if(a.i&&b.i)out.push([a.o,b.o,b.i],[a.o,b.i,a.i]);else if(a.i)out.push([a.o,b.o,a.i]);else if(b.i)out.push([a.o,b.o,b.i]);}}
+  return out;}
+function wtFill(A,w,r,k){if(!A)return;const S=wtShore(w,r);A.s??=[];fill(A,r,k);while(A.s.length<A.p.length/3*4)A.s.push(S.B,S.k,0,0);for(const t of wtRim(w,r))wtTri(A,t,k);}
+/* 只有中心线的水带：左右边线与原 strip 完全相同，横向按过渡带加列，纵向每 40 m 判一次两侧是不是岸 */
+function wtStrip(A,w,q,W,k){
+  if(!A)return;const h=W/2,K=w.n==='洛河'?1:w.n==='瀍河'?.7:.4,B=WT.band(K),v=w.n==='洛河'?.35:.2,O=h>B?[-h,B-h,h-B,h]:[-h,0,h],m=miters(q,false),R=O.map(o=>shift(q,m,o));
+  for(let i=0;i<q.length-1;i++){const dx=q[i+1][0]-q[i][0],dy=q[i+1][1]-q[i][1],L=hypot(dx,dy)||1,n=ceil(L/WT.run)||1,fl=[dx/L*v,-dy/L*v],N=[dy/L*.8,-dx/L*.8];
+    const row=j=>{const P=R.map(l=>[lerp(l[i][0],l[i+1][0],j/n),lerp(l[i][1],l[i+1][1],j/n)]),E=[P[0],P.at(-1)].map((p,s)=>!wtWet(p[0]+(s?N[0]:-N[0]),p[1]+(s?N[1]:-N[1]),w));
+      return P.map((p,c)=>{const a=O[c]+h,b=h-O[c];return{p,s:[min(B,E[0]?a:B,E[1]?b:B),K,...fl]};});};
+    let a=row(0);for(let j=1;j<=n;j++){const b=row(j);for(let c=0;c<O.length-1;c++){wtTri(A,[a[c],b[c],b[c+1]],k);wtTri(A,[a[c],b[c+1],a[c+1]],k);}a=b;}}
+}
 
 /* ───────────────────────── 7.20 实体工具层（solid.js）：墙 / 楼板 / 柱 / 栏杆 / 楼梯，几何与碰撞同一处登记 ─────────────────────────
    约定：
@@ -4376,6 +4445,7 @@ function skApply(){
   U.lamp.value*=1-.6*D;if(M.lattice)for(const m of[M.lattice,M.lantern,M.lampGlass])m.emissiveIntensity*=1-.5*D;
   if(INSIDE)for(const l of pts)l.intensity=l.userData.i*.85; // 与 placeLights 的室内口径一致，免得每次更新闪一下
   const n=U.night.value,L=WXU.uL.value;L[0]=lerp(1,.34,n);L[1]=lerp(.97,.36,n);L[2]=lerp(.93,.46,n);
+  pqGrade(); // 后期调色随天色走（post.js）
 }
 function skDraw(){
   tEl.value=(SKY.h-17)/7;const n=skName(SKY.h),s=skPhase(SKY.h),k=n+SKY.auto+SKY.wx;
@@ -4426,6 +4496,43 @@ function tickSky(dt){
   if(SKY.shown!==SKY.wx){SKY.a=max(0,SKY.a-dt/.6);if(!SKY.a){SKY.shown=SKY.wx;WXU.uRain.value=SKY.wx==='rain'?1:0;m.count=SKY.n[SKY.wx]??0;}}else if(m.count)SKY.a=min(1,SKY.a+dt/1.2);
   WXU.uA.value=SKY.a;m.visible=m.count>0&&SKY.a>0&&!INSIDE;if(!m.visible)return;
   const c=WXU.uC.value;if(follow)c.set(cur.x,cur.y+2.5,cur.z);else{const e=camera.position,k=cos(cur.pitch)*11;c.set(e.x-sin(cur.yaw)*k,e.y-sin(cur.pitch)*11,e.z-cos(cur.yaw)*k);}
+}
+
+/* ───────────────────────── 11.1 移轴景深与三档调色（post.js，TASK51） ─────────────────────────
+   · 并在既有的 grade 这一个 pass 里做，全屏 pass 数不变（场景 → 泛光 → 输出 → grade）。composer 被慢帧降级关掉时一并消失，画面回到直接渲染。
+   · 移轴是近似：没有用深度，只按屏幕高度在焦点带上下渐进模糊。远近不同的东西在同一高度会一样糊；焦点带内逐像素原样取色，不经过任何模糊。
+   · 调色跟着既有的时间走：skApply 每次更新天色后调 pqGrade()，按 TT（0 黄昏 → 1 深夜）与 skNoon(时刻) 混出昼 / 黄昏 / 夜，没有自己的时间。
+   · 手机与软件渲染档本来就不建 composer，这里不改；PQ.k 是万一将来打开时的强度，低于桌面。 */
+const PQ={k:MOBILE?.5:1,dof:.0026,foc:[.44,.3,.31,.26], // 焦点带：中心高度（0 底 1 顶）、向上半宽、向下半宽、渐变宽
+  // lo 暗部加色（偏冷）、hi 亮部乘色（偏暖）、sat 饱和、con 对比
+  day:{lo:[-.008,.002,.015],hi:[1.022,1.004,.968],sat:1.07,con:.15},
+  dusk:{lo:[-.012,.004,.025],hi:[1.042,1.002,.928],sat:1.09,con:.18},
+  night:{lo:[-.007,.002,.018],hi:[1.034,1,.942],sat:1.05,con:.12},
+  now:{lo:[0,0,0],hi:[1,1,1],sat:1,con:0,w:[0,1,0]}};
+const PQ_FS=`uniform sampler2D tDiffuse;uniform float uT,uDof;uniform vec4 uFoc;uniform vec3 uLo,uHi;uniform vec2 uGr;varying vec2 vUv;
+vec3 pqLens(vec2 p){
+ vec3 c=texture2D(tDiffuse,p).rgb;
+ float y=p.y-uFoc.x,k=smoothstep(0.,1.,(abs(y)-(y>0.?uFoc.y:uFoc.z))/uFoc.w);
+ vec2 sz=vec2(textureSize(tDiffuse,0));float r=uDof*k*sz.y;
+ if(r<.3)return c;
+ for(int i=0;i<12;i++){float a=float(i)*2.39996,q=sqrt((float(i)+.5)/12.)*r;c+=texture2D(tDiffuse,p+vec2(cos(a),sin(a))*q/sz).rgb;}
+ return c/13.;
+}
+vec3 pqTone(vec3 c){
+ float l=dot(c,vec3(.299,.587,.114)),s=max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b));
+ c=clamp(mix(vec3(l),c,mix(uGr.x,1.,s)),0.,1.);c=mix(c,c*c*(3.-2.*c),uGr.y);
+ c+=uLo*(1.-smoothstep(0.,.45,l));c*=mix(vec3(1.),uHi,smoothstep(.35,.95,l));
+ return c;
+}
+void main(){vec3 c=pqTone(clamp(pqLens(vUv),0.,1.));
+ vec2 q=vUv-.5;c*=1.-dot(q,q)*.42;
+ c+=(fract(sin(dot(gl_FragCoord.xy+uT,vec2(12.9898,78.233)))*43758.5453)-.5)*.014;
+ gl_FragColor=vec4(c,1.);}`;
+const pqUniforms=()=>({tDiffuse:{value:null},uT:{value:0},uDof:{value:PQ.dof*PQ.k},uFoc:{value:new THREE.Vector4(...PQ.foc)},uLo:{value:V(0,0,0)},uHi:{value:V(1,1,1)},uGr:{value:new THREE.Vector2(1,0)}});
+function pqGrade(){
+  const d=skNoon(SKY.h),n=(1-d)*smooth(.3,.8,TT),w=[d,1-d-n,n],P=[PQ.day,PQ.dusk,PQ.night],mx=f=>P.reduce((s,p,i)=>s+f(p)*w[i],0),N=PQ.now;
+  N.w=w;for(let i=0;i<3;i++){N.lo[i]=mx(p=>p.lo[i]);N.hi[i]=mx(p=>p.hi[i]);}N.sat=mx(p=>p.sat);N.con=mx(p=>p.con);
+  if(!composer||!grade)return;const u=grade.uniforms;u.uLo.value.set(...N.lo);u.uHi.value.set(...N.hi);u.uGr.value.set(N.sat,N.con);
 }
 
 /* ───────────────────────── 9. 人物：1.7m，头高≈0.233m（≈7.3 头身） ───────────────────────── */
@@ -7026,14 +7133,7 @@ function buildPost(){
   if(MOBILE)return;
   composer=new EffectComposer(renderer,new THREE.WebGLRenderTarget(4,4,{type:THREE.HalfFloatType,samples:4}));
   composer.addPass(new RenderPass(scene,camera));bloom=new UnrealBloomPass(new THREE.Vector2(256,256),.3,.55,.95);composer.addPass(bloom);composer.addPass(new OutputPass());
-  grade=new ShaderPass({uniforms:{tDiffuse:{value:null},uT:{value:0}},vertexShader:`varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
-    fragmentShader:`uniform sampler2D tDiffuse;uniform float uT;varying vec2 vUv;
-void main(){vec3 c=clamp(texture2D(tDiffuse,vUv).rgb,0.,1.);float l=dot(c,vec3(.299,.587,.114));
- c=mix(vec3(l),c,1.08);c=mix(c,c*c*(3.-2.*c),.16);
- c+=vec3(-.010,.006,.020)*(1.-smoothstep(0.,.45,l));c*=mix(vec3(1.),vec3(1.03,1.,.945),smoothstep(.35,.95,l));
- vec2 q=vUv-.5;c*=1.-dot(q,q)*.42;
- c+=(fract(sin(dot(gl_FragCoord.xy+uT,vec2(12.9898,78.233)))*43758.5453)-.5)*.014;
- gl_FragColor=vec4(c,1.);}`});composer.addPass(grade);
+  grade=new ShaderPass({uniforms:pqUniforms(),vertexShader:`varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,fragmentShader:PQ_FS});composer.addPass(grade);pqGrade();
 }
 function resize(){const w=innerWidth,h=innerHeight;camera.aspect=w/h;camera.updateProjectionMatrix();renderer.setPixelRatio(PR);renderer.setSize(w,h,false);if(composer){composer.setPixelRatio(PR);composer.setSize(w,h);}}
 addEventListener('resize',resize);
