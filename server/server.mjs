@@ -12,7 +12,9 @@ import { fileURLToPath } from 'node:url';
 import { parseConfig, SERVER_VERSION } from './config.mjs';
 import { Leaderboard } from './leaderboard.mjs';
 import { IntimacySystem } from './intimacy.mjs';
-const intimacy = new IntimacySystem(); // 亲密值接线 2026-12-31：身份=基名，内存态（Render免费档重启清零，正式版落盘）
+import { Accounts, openStore, parseUid, ERROR_TEXT, PROTO } from './accounts.mjs';
+import { Friends } from './friends.mjs';
+const intimacy = new IntimacySystem(); // 亲密值：身份一律用 UID（见 bondId），数值仍只在内存里，重启清零
 
 const STARTED_AT = Date.now();
 const CELL = 250;            // AOI 格边长(米)，订阅自身+周围8格 ≈ 750m 见方
@@ -320,12 +322,15 @@ function truncateName(s, max) {
   if (/[\ud800-\udbff]$/.test(t)) t = t.slice(0, -1); // 不劈开 emoji 代理对
   return t.replace(/[\u200c\u200d]+$/, '').trimEnd();
 }
-function cleanName(n) {
-  if (typeof n !== 'string') return '洛阳市民'; // 对象/数组/数字冒充昵称一律默认名
+const DEFAULT_NAME = '洛阳市民';
+function tidyName(n) { // 清洗但不截断；没有可见字符返回空串
   let s = n.normalize('NFKC').replace(nameStripRe, '').replace(loneSurrogateRe, '');
   s = s.replace(/\s+/g, ' ').replace(/^[\s\u200c\u200d]+|[\s\u200c\u200d]+$/g, '');
-  if (!hasVisibleName(s)) return '洛阳市民';
-  return truncateName(s, NAME_MAX) || '洛阳市民';
+  return hasVisibleName(s) ? s : '';
+}
+function cleanName(n) {
+  if (typeof n !== 'string') return DEFAULT_NAME; // 对象/数组/数字冒充昵称一律默认名
+  return truncateName(tidyName(n), NAME_MAX) || DEFAULT_NAME;
 }
 // ---- 聊天/私聊正文清洗（2026-12-30 Muse施工，非Opus）----
 // 探针实证旧口径（只剥 C0 后 trim/slice(120)）：双向控制符（U+202A-202E/
@@ -416,9 +421,85 @@ function assignName(base) { // players 在模块后部定义，hello 调用时�
   for (let i = 2; ; i++) {
     const suffix = '-' + i;
     const cand = truncateName(base, NAME_MAX - suffix.length) + suffix;
-    if (!taken.has(nameKey(cand)) && !RESERVED_NAME_KEYS.has(nameKey(cand))) return cand;
+    if (!taken.has(nameKey(cand)) && !RESERVED_NAME_KEYS.has(nameKey(cand)) && !accounts.named(cand)) return cand; // 后缀名也不撞别人占下的名字
   }
 }
+// ---- 账号与好友 ---- 账号记录、凭证、落盘在 accounts.mjs；好友关系在 friends.mjs；这里只管协议和会话。
+// 协议第 2 版（hello 带 proto:2）：
+//   {t:'register',proto,code,name} → {t:'account',proto,account:{name,uid},key}，回完就断。人这时已经在城里，但还没上线，别人看不见
+//   {t:'hello',proto,code,uid,key,name,friends,…} → welcome 多带 proto 与 account:{name,uid[,key]}（有 key 说明换了新凭证）
+//   不成一律 {t:'error',code,text[,retryAfterMs]}，code 见 accounts.mjs 的 ERROR_TEXT
+// 不带 proto 的是第 1 版：只有名字的老客户端和直达链接，按访客进城，没有账号和好友，也不能用别人注册过的名字。
+const HOME = path.dirname(fileURLToPath(import.meta.url));
+const IDENTITY_SECRET = (process.env.IDENTITY_SECRET || '').trim();
+if (IDENTITY_SECRET.length < 32)
+  console.warn('[config] 提醒: ' + (IDENTITY_SECRET ? 'IDENTITY_SECRET 不足 32 位，未采用' : '未设 IDENTITY_SECRET') +
+    '：凭证密钥改用账号目录里自动生成的 identity.key，磁盘一清空，老玩家就得换新 UID');
+// 账号名比对再严一档：空格、横杠、点这些也不算数，免得「小 满」「小-满」冒充「小满」
+const acctKey = s => nameKey(s).replace(/[\s\-_.·*~]/g, '');
+function checkName(raw) { // 注册名：不合格就说哪儿不行，不替玩家改字
+  const name = typeof raw === 'string' ? tidyName(raw) : '', key = acctKey(name);
+  if (!key) return { code: 'name_empty' };
+  if (name.length > NAME_MAX) return { code: 'name_long' };
+  if (filterText(name).hit) return { code: 'name_word' };
+  if (RESERVED_NAME_KEYS.has(key) || key === acctKey(DEFAULT_NAME) || parseUid(name)) return { code: 'name_reserved' };
+  return { name };
+}
+const accounts = new Accounts({ nameKey: acctKey, checkName, store: openStore(process.env, HOME),
+  secret: IDENTITY_SECRET.length < 32 ? '' : IDENTITY_SECRET,
+  nameBusy: key => [...players.values()].some(q => acctKey(q.name) === key || acctKey(q.baseName) === key) }); // 访客没有占名，但人正在城里就算重名
+const friends = new Friends({ accounts });
+if (accounts.size) console.log(`[accounts] 读回账号 ${accounts.size} 个`);
+for (const a of accounts.byUid.values()) for (const uid of a.blocked) intimacy.block(a.uid, uid);
+process.on('exit', () => accounts.flush()); // 正常停机、二次信号、运行期错误退出都从这儿走；只有 SIGKILL 和断电会丢最近一秒
+const refuse = (p, { code, retryAfterMs }) => {
+  send(p, { t: 'error', code, text: ERROR_TEXT[code], ...(retryAfterMs ? { retryAfterMs } : {}) }); closeConn(p); };
+function handleRegister(p, m) {
+  const r = accounts.register(m.name, p.ip);
+  if (!r.ok) return refuse(p, r);
+  send(p, { t: 'account', proto: PROTO, account: { name: r.account.name, uid: r.account.uid }, key: r.key }); closeConn(p);
+}
+// hello 里的账号核对。返回 {account, key?}（访客 account 为 null）或 {code}
+function helloAccount(m, guestName, ip) {
+  const proto = m.proto === undefined ? 1 : m.proto;
+  if (!Number.isInteger(proto) || proto < 1) return { code: 'bad_proto' };
+  if (proto === 1) return accounts.named(guestName) ? { code: 'name_taken' } : { account: null };
+  if (m.uid === undefined || m.key === undefined) return { code: 'need_account' };
+  const r = accounts.login(m);
+  if (r.ok || r.code !== 'lost') return r;
+  const again = accounts.register(m.name, ip); // 名册和密钥都丢过：名字还空着就换发新 UID，不把老玩家拦在门外
+  return again.ok ? again : { code: again.code, retryAfterMs: again.retryAfterMs };
+}
+const sessionOf = uid => players.get(friends.session(uid)); // UID → 这个人现在的连接
+const sendFriends = a => { const q = a && sessionOf(a.uid); if (q) send(q, { t: 'friends', ...friends.view(a) }); };
+const tellFriends = (a, on) => { for (const uid of friends.online(a)) { const q = sessionOf(uid); if (q) send(q, { t: 'friend_on', uid: a.uid, on }); } };
+function handleFriend(p, m) {
+  const action = typeof m.action === 'string' ? m.action.slice(0, 16) : '';
+  const ack = r => send(p, { t: 'friend_ack', action, ok: r.ok, ...(r.code ? { code: r.code } : {}),
+    ...(r.who ? { uid: r.who.uid, name: r.who.name } : {}), ...(r.became ? { became: true } : {}),
+    ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}) });
+  if (!p.me) return ack({ ok: false, code: 'need_account' });
+  const r = friends.act(p.me, action, m.who);
+  ack(r);
+  if (!r.ok) return;
+  sendFriends(p.me); sendFriends(r.who);
+  const q = r.who && sessionOf(r.who.uid);
+  if (!q) return;
+  if (action === 'add' && !r.became) send(q, { t: 'friend_req', uid: p.me.uid, name: p.me.name });
+  else if (action === 'accept' || r.became) send(q, { t: 'friend_yes', uid: p.me.uid, name: p.me.name });
+}
+// ---- 亲密值的身份 ---- 有账号的一律用 UID；访客没有 UID，用「guest:名字」顶着，不会和谁的 UID 撞上
+const bondId = q => q.me ? q.me.uid : 'guest:' + q.baseKey;
+const bondName = id => accounts.get(id)?.name || [...players.values()].find(q => bondId(q) === id)?.baseName || id.replace(/^guest:/, '');
+// 对方可以报会话 id、UID 或名字（老写法 /qinmi 名字）。返回 {id, q}：q 是对方的连接，不在线为空
+function bondTarget(m) {
+  const near = playerById(m.toId); if (near) return { id: bondId(near), q: near };
+  const text = typeof m.toName === 'string' ? m.toName.trim().slice(0, 32) : ''; if (!text) return { id: null };
+  const a = accounts.find(text); if (a) return { id: a.uid, q: sessionOf(a.uid) };
+  const key = nameKey(text), q = [...players.values()].find(q => q.baseKey === key || nameKey(q.name) === key);
+  return q ? { id: bondId(q), q } : { id: 'guest:' + key };
+}
+const bondView = (pair, me) => { const uid = pair.a === me ? pair.b : pair.a; return { name: bondName(uid), uid, ...pair }; }; // 从 me 这边看：对方是谁
 const validStateName = s => typeof s === 'string' && s.length >= 1 && s.length <= 64 &&
   !nameBadRe.test(s) && hasVisibleName(s);
 function pruneExpired(now) { // 返回是否有清理（调用方决定是否回写快照）
@@ -1159,7 +1240,7 @@ function handle(p, msg) {
   if (!m || typeof m.t !== 'string') return;
 
   if (!p.authed) {
-    if (m.t !== 'hello') return;
+    if (m.t !== 'hello' && m.t !== 'register') return;
     const ip = p.ip, f = OPEN_ACCESS ? null : authFailRecord(ip, now);
     if (f && f.until > now) { // 锁定期内一律拒绝且不延长锁定（见 authFails 注释）
       authRateRejected++;
@@ -1173,15 +1254,22 @@ function handle(p, msg) {
       return closeConn(p);
     }
     authFails.delete(ip); // 正确码清零失败计数与退避等级（满员被拒也清，码已验明）
+    if (m.t === 'register') return handleRegister(p, m); // 只建账号，不上线
     if (players.size >= MAX_PLAYERS) { send(p, { t: 'error', code: 'full', text: '服务器满员' }); return closeConn(p); }
     const joinWait = takeJoinToken(ip, now); // 成功进入限频（防进出 churn 广播放大，见 joinBuckets 注释）
     if (joinWait) { joinRateRejected++;
       send(p, { t: 'error', code: 'busy', retryAfterMs: joinWait, text: '进入太频繁，稍后自动重试' });
       return closeConn(p); }
-    p.authed = true; clearTimeout(p.helloTimer); releaseUnauth(p); // 认证成功释放未认证名额
     // 昵称清洗（NFKC/剥不可见与双向符，见 cleanName）后过敏感词；打码可能
     // 膨胀（单字敏感词打成 **），故打码后再截断一次。去重/保留名见 assignName。
-    const baseName = truncateName(filterText(cleanName(m.name)).text, NAME_MAX) || '洛阳市民';
+    let baseName = truncateName(filterText(cleanName(m.name)).text, NAME_MAX) || DEFAULT_NAME;
+    const id = helloAccount(m, baseName, ip);
+    if (id.code) return refuse(p, id);
+    p.authed = true; clearTimeout(p.helloTimer); releaseUnauth(p); // 认证成功释放未认证名额
+    p.me = id.account;
+    if (p.me) { baseName = p.me.name;
+      const old = sessionOf(p.me.uid); // 同一个账号又上线（断线没收干净、另开一页）：旧连接让位，不变成「名字-2」
+      if (old) { send(old, { t: 'error', code: 'replaced', text: ERROR_TEXT.replaced }); drop(old); closeConn(old); } }
     p.name = assignName(baseName); p.baseKey = nameKey(baseName); p.baseName = baseName;
     // 同名变体（大小写/全角/零宽/后缀）继承禁言：按等价键查注册表最长一条
     // 复制到最终昵称，防原名在线时第二连接拿后缀、或原名离线后换大小写重连
@@ -1203,8 +1291,11 @@ function handle(p, msg) {
     players.set(p.id, p); gridAdd(p);
     const near = [...nearIds(p)].map(id => pub(players.get(id)));
     p.seen = new Set(near.map(q => q[0]));
-    send(p, { t: 'welcome', id: p.id, name: p.name, online: players.size, players: near });
+    send(p, { t: 'welcome', id: p.id, name: p.name, online: players.size, players: near,
+      ...(p.me ? { proto: PROTO, account: { name: p.me.name, uid: p.me.uid, ...(id.key ? { key: id.key } : {}) } } : {}) });
     if (p.closed || p.gone) return; // welcome 触发慢消费者断开：不再给附近玩家加幽灵 seen/join
+    if (p.me) { const changed = friends.arrive(p.me, p.id, m.friends);
+      sendFriends(p.me); changed.forEach(sendFriends); tellFriends(p.me, true); }
     for (const id of p.seen) { if (p.closed || p.gone) return;
       const q = players.get(id);
       if (q && !q.closed && !q.gone) { q.seen.add(p.id); send(q, { t: 'join', player: pub(p) }); } }
@@ -1245,18 +1336,21 @@ function handle(p, msg) {
     broadcastChat({ t: 'chat', from: p.id, name: p.name, text, bubble: true }); // 全服聊天+头顶气泡
   } else if (m.t === 'pm') {
     const raw = cleanChatText(m.text); // 与全局聊天同清洗口径
-    const to = playerById(m.to);
-    if (!raw || !to) return;
+    const toUid = m.toUid === undefined ? '' : parseUid(m.toUid); // 好友按 UID 发，对方重连过也不会发错人；to=会话 id 是老写法
+    const to = m.toUid === undefined ? playerById(m.to) : sessionOf(toUid);
+    if (!raw || !to && !toUid) return;
     if (isMuted(p)) return muteNotice(p);
     const waitPm = takeToken(p.rate.pm, PM_BURST, PM_REFILL_MS, now);
     if (waitPm) { pmRateDropped++; return rateNotice(p, 'pm', waitPm, now); }
+    const no = !to ? 'offline' : p.me && to.me && friends.isBlocked(p.me, to.me) ? 'blocked' : '';
+    if (no) return send(p, { t: 'pm_fail', code: no, uid: toUid || to.me.uid });
     const { text, hit } = filterText(raw); // 私聊同样过滤
     if (hit && SENSITIVE_MODE === 'reject')
       return send(p, { t: 'sys', text: '消息含敏感词，未发送' }); // 已占令牌，防试探刷
     recordRecent(p, 'pm', text, to.id);
     appendLog(CHAT_LOG_FILE, { ts: now, kind: 'pm', fromId: p.id, fromName: p.name, toId: to.id, toName: to.name, text, filtered: hit });
     send(to, { t: 'pm', from: p.id, name: p.name, text, bubble: false }); // 私聊不上气泡
-    send(p, { t: 'pm', from: p.id, name: p.name, text, bubble: false, echo: true });
+    send(p, { t: 'pm', from: p.id, name: p.name, text, bubble: false, echo: true, toName: to.name }); // 回显带上发给谁
   } else if (m.t === 'report') {
     handleReport(p, typeof m.targetId === 'number' ? m.targetId : m.targetName, m.reason);
   } else if (m.t === 'admin') {
@@ -1273,12 +1367,11 @@ function handle(p, msg) {
 
   } else if (m.t === 'intimacy') {
     // 亲密值协议：{t:'intimacy',action,toId|toName,...} 回 intimacy_ack，通知对方 intimacy 事件
-    const target = playerById(m.toId) || [...players.values()].find(q => q.baseName === m.toName || q.name === m.toName);
-    const me = p.baseName, other = target ? target.baseName : (typeof m.toName === 'string' ? m.toName.slice(0,32) : null);
+    const { id: other, q: target } = bondTarget(m), me = bondId(p);
     const dist = target ? Math.hypot(p.x-target.x, p.z-target.z) : Infinity;
     let r;
     switch (m.action) {
-      case 'list': r = { ok:true, pairs: intimacy.listPairs(me) }; break;
+      case 'list': r = { ok:true, pairs: intimacy.listPairs(me).map(x => bondView(x, me)) }; break;
       case 'request': r = other ? intimacy.requestPair(me, other) : {ok:false,reason:'no-target'}; break;
       case 'accept': r = other ? intimacy.acceptPair(me, other) : {ok:false,reason:'no-target'}; break;
       case 'decline': r = other ? intimacy.declinePair(me, other) : {ok:false,reason:'no-target'}; break;
@@ -1297,9 +1390,14 @@ function handle(p, msg) {
       case 'unblock': r = other ? intimacy.unblock(me, other) : {ok:false,reason:'no-target'}; break;
       default: r = { ok:false, reason:'bad-action' };
     }
-    send(p, { t:'intimacy_ack', action:m.action, ...r });
+    if (r.ok && (m.action === 'block' || m.action === 'unblock') && p.me && accounts.get(other)) { // 拉黑记进账号：好友一并断掉，重启后还认
+      const who = accounts.get(other); friends[m.action](p.me, who); sendFriends(p.me); sendFriends(who); }
+    const seen = id => r.pair ? { ...r, pair: bondView(r.pair, id) } : r;
+    send(p, { t:'intimacy_ack', action:m.action, ...seen(me) });
     if (target && target.id !== p.id && m.action !== 'list')
-      send(target, { t:'intimacy', action:m.action, from:p.id, name:p.name, result:r });
+      send(target, { t:'intimacy', action:m.action, from:p.id, name:p.name, result:seen(other) });
+  } else if (m.t === 'friend') {
+    handleFriend(p, m); // {t:'friend',action:'add'|'accept'|'decline'|'remove',who:UID 或名字}
   } else if (m.t === 'ping') send(p, { t: 'pong', ts: m.ts });
 }
 function refreshSeen(p) {
@@ -1322,6 +1420,7 @@ function refreshSeen(p) {
 function drop(p) {
   if (!p.authed || p.gone) return; p.gone = true;
   gridRemove(p); players.delete(p.id);
+  if (p.me) { friends.leave(p.me, p.id); tellFriends(p.me, false); }
   // 快照迭代：send(leave) 触发对方慢消费者断开会嵌套 drop 并改 p.seen，
   // 快照保证每个成员的 seen 清理都执行到（已终局者 send 自动跳过）
   for (const id of [...p.seen]) { const q = players.get(id); if (q) { q.seen.delete(p.id); send(q, { t: 'leave', id: p.id }); } }
@@ -1378,6 +1477,7 @@ function adminStatusPayload() {
     rateBuckets: rateBuckets.size, authFailEntries: authFails.size,
     leaderboard: { file: !!CFG.leaderboardFile, ...leaderboard.stats,
       entries: [...leaderboard.boards.values()].reduce((s, b) => s + b.size, 0) },
+    accounts: { count: accounts.size, online: friends.sessions.size, file: !!accounts.store.file, ...accounts.stats },
     outboundQueued, outboundQueuedMax,
     counters: { moveRejected, unauthRejected, helloTimeouts, handshakeRejected,
       authFailures, authLocks, authRateRejected,
@@ -1581,7 +1681,7 @@ server.on('upgrade', (req, socket, head) => {
   }
   if (!wsAccept(req, socket)) return;
   const p = { id: nextId++, socket, ip, authed: false, unauthCounted: true, helloTimer: null,
-    name: '', x: 0, y: 0, z: 0, ry: 0, mode: 'walk', veh: 0, color: 0, cell: '', seen: new Set(),
+    name: '', me: null, x: 0, y: 0, z: 0, ry: 0, mode: 'walk', veh: 0, color: 0, cell: '', seen: new Set(),
     bucket: [], rate: null, dirty: false, gone: false, closed: false, lastSeen: Date.now(),
     recent: [], lastReport: 0, adminFails: 0, lastMuteNotice: 0,
     moveBudget: 0, tpTokens: 0, moveAt: 0, moveRejectAt: 0, moveCand: null };
