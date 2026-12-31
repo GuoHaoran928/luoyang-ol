@@ -1,0 +1,22 @@
+# 网上洛阳联机服务器 · Render 免费档测试部署
+# Render 控制台 New > Blueprint 选本仓库即可；或 New > Web Service 手填：
+# Runtime Node / Build: npm install / Start: node server.mjs / Plan: Free
+services:
+  - type: web
+    name: luoyang-mp
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.mjs
+    healthCheckPath: /healthz
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: TRUST_PROXY
+        value: "1"
+      # 测试期开放进入（无内测码）：知道域名的人都能进，仅供主人多设备测试
+      # 正式上线改 BETA_CODES 长随机码并删此项
+      - key: ALLOW_NO_BETA_CODE
+        value: "1"
+      - key: MAX_PLAYERS
+        value: "100"
