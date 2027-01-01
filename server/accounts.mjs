@@ -2,9 +2,11 @@
 // 分层：server.mjs（协议、会话）→ friends.mjs（关系）→ 本文件的 Accounts（账号记录）→ Store（存哪儿）。
 //
 // 一条账号记录（schemaVersion 1）：
-//   {uid, name, nameKey, createdAt, lastSeen, friends[], pendingIn[], pendingOut[], blocked[]}，后四项都是 uid。
+//   {uid, name, nameKey, createdAt, lastSeen, friends[], pendingIn[], pendingOut[], blocked[], pw?}，中间四项都是 uid。
 // UID 是公开的（要报给朋友），所以登录另要凭证：HMAC-SHA256(密钥, uid + nameKey)，只存玩家本机，
 // 服务器不存凭证，拿密钥重算核对。文件丢了但密钥还在（IDENTITY_SECRET），凭证照样能证明「这个 UID 是我的」，按原 UID 补档。
+// pw 是换设备登录用的密码，可有可无，只存加盐的 scrypt 结果，没有这个字段就是没设过。它没让 schemaVersion 升版：
+// 旧文件照读；万一退回旧版服务器，账号和好友都在，只是旧版不认 pw、下次写盘就丢掉，密码得重设。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,8 +20,15 @@ export const ACCOUNT_LIMITS = {
   nameBurst: 40, nameRefillMs: 5000,  // 注册限流，按 IP
   holdMs: 30 * 60e3,                  // 注册了却一直没进城：过时放出名字，UID 作废不再发
   retired: 100000,
+  // 密码试错限流，三层都过才去算哈希。登录成功退还次数；一对一那层最紧，账号那层最松，免得别人乱试把真主人锁在门外
+  pwPair: [5, 60e3], pwIp: [20, 15e3], pwUid: [30, 60e3], // [连试几次, 之后多久恢复一次]：同 IP 同账号 / 同 IP / 同账号
+  hashing: 16,                        // 同时排队算哈希的上限，超了请人过会儿再来
 };
+export const PW_MIN = 6, PW_MAX = 64;
 export const ERROR_TEXT = {
+  pw_short: `密码至少 ${PW_MIN} 位`, pw_long: `密码最多 ${PW_MAX} 位`, pw_weak: '这个密码太好猜了，换一个吧', pw_old: '旧密码不对',
+  pw_rate: '试得太多了，歇一会儿再来', pw_busy: '这会儿人多，过几秒再试',
+  login_bad: '账号或密码不对。没设过密码的账号，要先在原来的设备上设一个',
   name_empty: '名字不能空着', name_long: '名字最多 16 个字', name_word: '这个名字里有不让用的词，换一个吧',
   name_reserved: '这个名字不能用，换一个吧', name_taken: '这个名字有人用了，换一个吧', name_rate: '起名太频繁，等一会儿再试',
   accounts_full: '账号满了，等一会儿再试', bad_account: '账号对不上，重新建一个吧', need_account: '还没有账号，先取个名字',
@@ -49,6 +58,35 @@ export class Buckets {
     if (b.n >= 1) { b.n--; return 0; }
     return Math.ceil((1 - b.n) * refillMs);
   }
+  back(key, burst) { const b = this.map.get(key); if (b) b.n = Math.min(burst, b.n + 1); } // 退还一次
+}
+
+// ---- 密码 ---- 存成一行：scrypt$N$r$p$盐$结果。参数跟着走，以后调高了老密码照样能验
+const PW_COST = { N: 16384, r: 8, p: 5 }; // 每次占 16 MB 内存，在线程池里算，不卡主循环
+const pwText = v => typeof v === 'string' && v.length <= 256 ? v.normalize('NFKC') : ''; // 全角半角算同一个密码：手机和电脑输入法不一样
+const PW_COMMON = new Set(['123456', '1234567', '12345678', '123456789', '1234567890', '654321', '123123', '123321', 'abc123', 'abcdef', 'qwerty', 'password', 'passwd', 'iloveyou', 'luoyang']);
+export function pwProblem(raw, account) { // 合格返回空串，不合格返回错误码
+  if (typeof raw === 'string' && raw.length > 256) return 'pw_long';
+  const s = pwText(raw), n = [...s].length, low = s.toLowerCase();
+  if (n < PW_MIN) return 'pw_short';
+  if (n > PW_MAX) return 'pw_long';
+  if (!s.trim() || new Set(low).size < 2 || PW_COMMON.has(low) || account && (parseUid(s) || parseUid('LY-' + s)) === account.uid) return 'pw_weak';
+  return '';
+}
+const scrypt = (s, salt, { N, r, p }) => new Promise((ok, no) => crypto.scrypt(s, salt, 32, { N, r, p, maxmem: 256 * N * r }, (e, k) => e ? no(e) : ok(k)));
+function pwParse(line) { // 不像样的返回 null
+  const m = typeof line === 'string' && /^scrypt\$(\d{4,6})\$(\d{1,2})\$(\d{1,2})\$([\w-]{22})\$([\w-]{43})$/.exec(line); if (!m) return null;
+  const [N, r, p] = m.slice(1, 4).map(Number);
+  return N >= 1024 && N <= 131072 && (N & (N - 1)) === 0 && r >= 1 && r <= 16 && p >= 1 && p <= 16 ? { N, r, p, salt: Buffer.from(m[4], 'base64url'), hash: Buffer.from(m[5], 'base64url') } : null;
+}
+async function pwHash(raw, cost) {
+  const salt = crypto.randomBytes(16), k = await scrypt(pwText(raw), salt, cost);
+  return `scrypt$${cost.N}$${cost.r}$${cost.p}$${salt.toString('base64url')}$${k.toString('base64url')}`;
+}
+// 没有这个账号、账号没设密码，也照样算一遍再说不对：光看快慢分不出差在哪儿
+async function pwCheck(raw, line, cost) {
+  const q = pwParse(line) || { ...cost, salt: Buffer.alloc(16), hash: null }, k = await scrypt(pwText(raw), q.salt, q);
+  return !!q.hash && crypto.timingSafeEqual(k, q.hash);
 }
 
 // ---- 存储 ----
@@ -141,8 +179,9 @@ const LISTS = ['friends', 'pendingIn', 'pendingOut', 'blocked'];
 export class Accounts {
   // checkName(原文) → {name} 或 {code}：清洗、敏感词、保留名归服务器管；nameBusy(nameKey)：访客正用着这个名字
   constructor({ nameKey, checkName = name => ({ name }), nameBusy = () => false, store = new MemoryStore(), secret = '',
-    now = Date.now, limits = {}, saveMs = 1000, log = console }) {
-    Object.assign(this, { nameKey, checkName, nameBusy, store, now, saveMs, log });
+    now = Date.now, limits = {}, saveMs = 1000, log = console, pwCost = PW_COST }) {
+    Object.assign(this, { nameKey, checkName, nameBusy, store, now, saveMs, log, pwCost });
+    this.tries = new Buckets(now); this.hashing = 0;
     this.limits = { ...ACCOUNT_LIMITS, ...limits };
     this.byUid = new Map(); this.byName = new Map(); this.retired = new Set();
     this.buckets = new Buckets(now);
@@ -175,6 +214,7 @@ export class Accounts {
     const account = this.#add(uid, c.name, nameKey);
     return { ok: true, account, key: this.#sign(uid, nameKey) };
   }
+  abandon(a) { if (!a.lastSeen && this.byUid.get(a.uid) === a) this.#drop(a); } // 刚建好就没人要了：没进过城的才能放
   // 回 {ok, account, key?}：key 只在要换新凭证时有。lost = 名册里没这个 UID、凭证也认不出（文件和密钥都丢了）
   login({ uid, key, name }) {
     const known = this.byUid.get(uid);
@@ -189,6 +229,43 @@ export class Accounts {
     if (!this.#room()) return { ok: false, code: 'accounts_full' };
     this.retired.delete(uid);
     return { ok: true, account: this.#add(uid, c.name, nameKey), ...(by ? { key: this.#sign(uid, nameKey) } : {}) };
+  }
+  // 换设备：UID 或名字加密码 → 这个账号和它的凭证。没这人、没设密码、密码错，回的是同一句话
+  async loginPassword({ who, pw, ip = '' }) {
+    const a = this.find(who), id = a ? a.uid : 'x:' + (typeof who === 'string' ? this.nameKey(who.trim().slice(0, 40).normalize('NFKC')) : '');
+    const r = await this.#try(id, ip, () => pwCheck(pw, a?.pw, this.pwCost));
+    if (r.code) return { ok: false, ...r };
+    if (!r.pass || this.byUid.get(a.uid) !== a) return { ok: false, code: 'login_bad' };
+    return { ok: true, account: a, key: this.#sign(a.uid, a.nameKey) };
+  }
+  // 设密码、改密码。设过的要先对上旧密码；人已经凭凭证登录着，所以能说清是旧密码不对
+  async setPassword(a, pw, old, ip = '') {
+    const why = pwProblem(pw, a); if (why) return { ok: false, code: why };
+    if (a.pw) {
+      const was = a.pw, r = await this.#try(a.uid, ip, () => pwCheck(old, was, this.pwCost));
+      if (r.code) return { ok: false, ...r };
+      if (!r.pass || a.pw !== was) return { ok: false, code: 'pw_old' };
+    }
+    const was = a.pw, line = await this.#queue(() => pwHash(pw, this.pwCost));
+    if (!line) return { ok: false, code: 'pw_busy' };
+    if (a.pw !== was || this.byUid.get(a.uid) !== a) return { ok: false, code: 'pw_busy' }; // 算的工夫里别处先改了
+    a.pw = line; this.touch(a);
+    return { ok: true };
+  }
+  async #queue(job) { // 排不上返回 null
+    if (this.hashing >= this.limits.hashing) return null;
+    this.hashing++; try { return await job(); } finally { this.hashing--; }
+  }
+  async #try(id, ip, check) { // 先扣次数再算，并发着试也绕不过去；对了就退还
+    const rows = [['p', ip + '|' + id, this.limits.pwPair], ['i', ip, this.limits.pwIp], ['u', id, this.limits.pwUid]].map(([k, key, lim]) => [k + '|' + key, ...lim]);
+    let wait = 0; const took = [];
+    for (const row of rows) { wait = this.tries.take(...row); if (wait) break; took.push(row); }
+    const undo = () => { for (const [key, burst] of took) this.tries.back(key, burst); };
+    if (wait) { undo(); return { code: 'pw_rate', retryAfterMs: wait }; }
+    const pass = await this.#queue(check);
+    if (pass === null) { undo(); return { code: 'pw_busy' }; }
+    if (pass) undo();
+    return { pass };
   }
 
   // ---- 落盘 ---- 改了记录就 touch；攒 saveMs 一起写，写失败过几秒再试
@@ -227,6 +304,7 @@ export class Accounts {
           this.byUid.has(r.uid) || this.byName.has(r.nameKey)) { bad++; continue; }
       const a = { uid: r.uid, name: r.name, nameKey: r.nameKey, createdAt: r.createdAt, lastSeen: r.lastSeen };
       for (const k of LISTS) a[k] = new Set((Array.isArray(r[k]) ? r[k] : []).filter(isUid));
+      if (r.pw !== undefined) pwParse(r.pw) ? a.pw = r.pw : bad++; // 密码那行坏了就当没设过，账号照留
       this.byUid.set(a.uid, a); this.byName.set(a.nameKey, a.uid);
     }
     for (const uid of data.retired) if (isUid(uid) && !this.byUid.has(uid)) this.retired.add(uid);

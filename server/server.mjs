@@ -12,8 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { parseConfig, SERVER_VERSION } from './config.mjs';
 import { Leaderboard } from './leaderboard.mjs';
 import { IntimacySystem } from './intimacy.mjs';
-import { Accounts, openStore, parseUid, ERROR_TEXT, PROTO } from './accounts.mjs';
+import { Accounts, Buckets, openStore, parseUid, pwProblem, ERROR_TEXT, PROTO } from './accounts.mjs';
 import { Friends } from './friends.mjs';
+import { CloudSaves, Upload, Download, openSaves, CLOUD_TEXT } from './cloudsave.mjs';
+import { Party, validLook } from './party.mjs'; // 同车乘客 + 小游戏 + 定制形象/共享车（2027-01-01 Muse施工，非Opus）
 const intimacy = new IntimacySystem(); // 亲密值：身份一律用 UID（见 bondId），数值仍只在内存里，重启清零
 
 const STARTED_AT = Date.now();
@@ -429,6 +431,13 @@ function assignName(base) { // players 在模块后部定义，hello 调用时�
 //   {t:'register',proto,code,name} → {t:'account',proto,account:{name,uid},key}，回完就断。人这时已经在城里，但还没上线，别人看不见
 //   {t:'hello',proto,code,uid,key,name,friends,…} → welcome 多带 proto 与 account:{name,uid[,key]}（有 key 说明换了新凭证）
 //   不成一律 {t:'error',code,text[,retryAfterMs]}，code 见 accounts.mjs 的 ERROR_TEXT
+// 密码与云存档（仍是第 2 版，都是新增的，老客户端不发也不受影响）：
+//   register 可带 pw；account 回来时 pw:true/false 说明设没设上
+//   {t:'login',proto,code,who:UID 或名字,pw} → {t:'account',…,key,pw:true,cloud:概况或 null}，回完就断，之后照常 hello
+//   welcome 多带 cloud:{pw,save:概况或 null[,down:true]}。概况 = {rev,hash,bytes,at,dev,coins,stamps}，见 cloudsave.mjs
+//   {t:'password',pw,old} → {t:'password_ack',ok[,code,text,retryAfterMs]}
+//   {t:'cloud_put',id,seq,parts,data[,bytes,hash,base,dev]}（方括号里的只在头一片）→ 收齐或出错时回一条 {t:'cloud_ack',id,ok[,code,text,cloud,retryAfterMs]}
+//   {t:'cloud_get',id,seq} → 从 seq 起给一批 {t:'cloud_part',id,seq,parts,data[,cloud]}，收齐这批再要下一批
 // 不带 proto 的是第 1 版：只有名字的老客户端和直达链接，按访客进城，没有账号和好友，也不能用别人注册过的名字。
 const HOME = path.dirname(fileURLToPath(import.meta.url));
 const IDENTITY_SECRET = (process.env.IDENTITY_SECRET || '').trim();
@@ -454,10 +463,55 @@ for (const a of accounts.byUid.values()) for (const uid of a.blocked) intimacy.b
 process.on('exit', () => accounts.flush()); // 正常停机、二次信号、运行期错误退出都从这儿走；只有 SIGKILL 和断电会丢最近一秒
 const refuse = (p, { code, retryAfterMs }) => {
   send(p, { t: 'error', code, text: ERROR_TEXT[code], ...(retryAfterMs ? { retryAfterMs } : {}) }); closeConn(p); };
+const sendAccount = (p, r, more) => { send(p, { t: 'account', proto: PROTO, account: { name: r.account.name, uid: r.account.uid }, key: r.key, ...more }); closeConn(p); };
+// 算密码哈希要等线程池。等的时候这条连接别的话一概不理（p.busy），免得一条连接塞进好几件事。
+// 握手倒计时也先停下：机器忙时一次要算好几秒，不能算着算着把人掐了。不会一直占着，算完两条路都会断开
+const whileBusy = (p, job) => { p.busy = true; clearTimeout(p.helloTimer); job.catch(e => { console.error('[accounts] 密码处理出错', e?.code || e?.name || ''); refuse(p, { code: 'pw_busy' }); }).finally(() => { p.busy = false; }); };
 function handleRegister(p, m) {
+  const withPw = m.pw !== undefined && m.pw !== '', why = withPw ? pwProblem(m.pw) : '';
+  if (why) return refuse(p, { code: why }); // 密码不合格就先别占名字
   const r = accounts.register(m.name, p.ip);
   if (!r.ok) return refuse(p, r);
-  send(p, { t: 'account', proto: PROTO, account: { name: r.account.name, uid: r.account.uid }, key: r.key }); closeConn(p);
+  if (!withPw) return sendAccount(p, r);
+  whileBusy(p, accounts.setPassword(r.account, m.pw, undefined, p.ip).catch(() => ({ ok: false })).then(s => {
+    if (p.closed) return accounts.abandon(r.account); // 算完人已经走了，凭证送不到：名字放出来，他回头再起还能用
+    sendAccount(p, r, { pw: s.ok }); // 密码没设上也把号给他，页面上说一声
+  }));
+}
+function handleLogin(p, m) {
+  whileBusy(p, accounts.loginPassword({ who: m.who, pw: m.pw, ip: p.ip }).then(r => r.ok ? sendAccount(p, r, { pw: true, cloud: cloud.meta(r.account.uid) || null }) : refuse(p, r)));
+}
+function handlePassword(p, m) {
+  const ack = r => send(p, { t: 'password_ack', ok: r.ok, ...(r.ok ? {} : { code: r.code, text: ERROR_TEXT[r.code] }), ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}) });
+  if (!p.me) return ack({ ok: false, code: 'need_account' });
+  if (p.pwBusy) return ack({ ok: false, code: 'pw_busy' });
+  p.pwBusy = true;
+  accounts.setPassword(p.me, m.pw, m.old, p.ip).catch(() => ({ ok: false, code: 'pw_busy' })).then(r => { p.pwBusy = false; ack(r); });
+}
+// ---- 云存档 ---- 一个会话同时只传一样（p.xfer），上传下载都算；存取和核对在 cloudsave.mjs
+const cloud = new CloudSaves({ store: openSaves(process.env, HOME) }), cloudRate = new Buckets(Date.now);
+const cloudView = a => { const save = cloud.meta(a.uid); return { pw: !!a.pw, save: save || null, ...(save === undefined ? { down: true } : {}) }; }; // 读不了要明说，别让客户端当成「没存过」拿本机的盖上来
+function cloudAck(p, id, r) { send(p, { t: 'cloud_ack', id: Number.isInteger(id) ? id : 0, ok: r.ok === true, ...(r.ok ? {} : { code: r.code, text: CLOUD_TEXT[r.code] }), ...(r.cloud !== undefined ? { cloud: r.cloud } : {}), ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}) }); }
+function handleCloud(p, m, now) {
+  const no = (code, more) => { p.xferBad = m.id; cloudAck(p, m.id, { ok: false, code, ...more }); }, put = m.t === 'cloud_put', L = cloud.limits;
+  if (!p.me) return no('need_account');
+  let x = p.xfer; if (x && !x.saving && x.stale(now, L)) x = p.xfer = null;
+  if (m.seq === 0) {
+    if (x) return no('cloud_busy');
+    const wait = cloudRate.take(m.t + p.me.uid, ...L[put ? 'put' : 'get']); if (wait) return no('cloud_rate', { retryAfterMs: wait });
+    if (put) { const r = Upload.open(m, now); if (r.code) return no(r.code); x = p.xfer = r.up; }
+    else { if (!Number.isInteger(m.id) || m.id < 1) return no('cloud_bad'); const r = cloud.read(p.me.uid); if (!r) return no(r === null ? 'cloud_none' : 'cloud_down'); cloud.stats.gets++; x = p.xfer = new Download(m.id, r, now); }
+  } else if (!x || x.saving || (x instanceof Upload) !== put || x.id !== m.id) return x || p.xferBad === m.id ? undefined : no('cloud_bad'); // 作废了的只回一声，后面还在路上的片不再一片一回；正传着别的也不理
+  if (!put) {
+    if (m.seq !== x.next) { p.xfer = null; return no('cloud_bad'); }
+    for (const part of x.batch(L.window, now)) send(p, part);
+    if (x.next >= x.parts) p.xfer = null;
+    return;
+  }
+  const bad = x.add(m, now); if (bad) { p.xfer = null; return no(bad); }
+  if (x.save === undefined) return;
+  x.saving = true; // 收齐了就写，人这时断线也照写：关页面前最后那一传就靠它
+  cloud.put(p.me.uid, x).then(r => { if (p.xfer === x) p.xfer = null; cloudAck(p, x.id, r); });
 }
 // hello 里的账号核对。返回 {account, key?}（访客 account 为 null）或 {code}
 function helloAccount(m, guestName, ip) {
@@ -701,6 +755,7 @@ function rateNotice(p, kind, retryAfterMs, now) { // 超限提示限频，防提
 }
 
 const players = new Map();   // id -> player
+const party = new Party({ players, send, byUid: uid => sessionOf(uid) }); // 同车/小游戏，纯内存
 // 排行榜（2026-12-30 Muse施工，非Opus）：身份=昵称基名等价键（后缀连接同人），
 // 成绩客户端上报+服务端合理性校验，防刷边界见 LEADERBOARD.md；文件可选默认纯内存
 const leaderboard = new Leaderboard({ file: CFG.leaderboardFile });
@@ -873,19 +928,19 @@ function nearIds(p) {
 // 旧客户端兼容：只发旧 modeCode 0..3（veh/color 缺失）按原模式处理、车型未知；
 // 完全缺状态字段按步行。非法枚举/类型/超长/模式-车型-颜色组合不合法一律降级步行，
 // 位置照常接受、不断线、不污染其他玩家。
-const MODES = ['walk', 'ride', 'drive', 'swim', 'boat', 'metro'];
+const MODES = ['walk', 'ride', 'drive', 'swim', 'boat', 'metro', 'pass']; // pass=同车乘客（2027-01-01，与 net.js 同表）
 const VEHS = ['', 'bike', 'ebike', 'moto', 'car', 'roadster', 'coupe', 'gt', 'suv',
   'sb1', 'sb2', 'ai0', 'ai1', 'ai2', 'ai3', 'ai4', 'ai5'];
 const COLOR_MAX = [0, 0, 0, 0, 0, 0, 5, 0, 0, 8, 4, 10, 10, 10, 10, 10, 10]; // 按 veh 下标
 const RIDE_VEHS = new Set([0, 1, 2, 3, 9, 10]);      // 0=旧客户端车型未知
 const DRIVE_VEHS = new Set([0, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16]);
-const MAX_STATE = 5 + 8 * 16 + 136 * 10;             // 1493，合法打包码上限
+const MAX_STATE = 6 + 8 * 16 + 136 * 10;             // 1494（含 pass），合法打包码上限
 const WALK_STATE = { mode: 'walk', veh: 0, color: 0 };
 function validState(mode, veh, color) { // 严格校验：枚举/类型/组合/颜色范围
   if (!MODES.includes(mode) || !Number.isInteger(veh) || veh < 0 || veh >= VEHS.length ||
       !Number.isInteger(color) || color < 0 || color > COLOR_MAX[veh]) return null;
   if (mode === 'ride') return RIDE_VEHS.has(veh) ? { mode, veh, color } : null;
-  if (mode === 'drive') return DRIVE_VEHS.has(veh) ? { mode, veh, color } : null;
+  if (mode === 'drive' || mode === 'pass') return DRIVE_VEHS.has(veh) ? { mode, veh, color } : null;
   return veh === 0 && color === 0 ? { mode, veh, color } : null; // walk/swim/boat/metro 无载具
 }
 function parseStateCode(v) { // 元组打包码；缺失/错类型/超范围/组合不合法 -> 步行
@@ -921,7 +976,7 @@ const DRIVE_SPEED = [83.3, 0, 0, 0, 66.7, 62.5, 83.3, 79.2, 52.8, 0, 0,
   55.6, 52.8, 62.5, 83.3, 79.2, 52.8];                                 // 按 veh 下标，veh=0 未知取 coupe
 function allowedSpeed(st) {
   const base = st.mode === 'ride' ? RIDE_SPEED[st.veh] * 1.24
-    : st.mode === 'drive' ? DRIVE_SPEED[st.veh]
+    : st.mode === 'drive' || st.mode === 'pass' ? DRIVE_SPEED[st.veh]
     : st.mode === 'swim' ? 2.4 : st.mode === 'boat' ? 18 : 5.2; // walk/metro
   return base * 1.25 + 1;
 }
@@ -960,7 +1015,7 @@ function moveCheck(p, x, z, st, now) {
   return false;
 }
 const q10 = v => Math.round(v * 10), q100 = v => Math.round(v * 100);
-const pub = p => [p.id, p.name, q10(p.x), q10(p.y), q10(p.z), q100(p.ry), packState(p)];
+const pub = p => [p.id, p.name, q10(p.x), q10(p.y), q10(p.z), q100(p.ry), packState(p), p.look ?? null]; // 尾位 lookCode，老客户端忽略、缺失为 null（旧版形象）
 const stateTuple = p => JSON.stringify([p.id, q10(p.x), q10(p.y), q10(p.z), q100(p.ry), packState(p)]);
 // 内测码比对：候选与每个码都先 SHA-256 再常量时间比对、逐个比完不提前
 // 退出——不泄露码长、不泄露命中第几个码（此前只比同长码且 some() 提前
@@ -1240,7 +1295,7 @@ function handle(p, msg) {
   if (!m || typeof m.t !== 'string') return;
 
   if (!p.authed) {
-    if (m.t !== 'hello' && m.t !== 'register') return;
+    if (m.t !== 'hello' && m.t !== 'register' && m.t !== 'login' || p.busy) return;
     const ip = p.ip, f = OPEN_ACCESS ? null : authFailRecord(ip, now);
     if (f && f.until > now) { // 锁定期内一律拒绝且不延长锁定（见 authFails 注释）
       authRateRejected++;
@@ -1255,6 +1310,7 @@ function handle(p, msg) {
     }
     authFails.delete(ip); // 正确码清零失败计数与退避等级（满员被拒也清，码已验明）
     if (m.t === 'register') return handleRegister(p, m); // 只建账号，不上线
+    if (m.t === 'login') return handleLogin(p, m); // 换设备：拿密码换凭证，也不上线
     if (players.size >= MAX_PLAYERS) { send(p, { t: 'error', code: 'full', text: '服务器满员' }); return closeConn(p); }
     const joinWait = takeJoinToken(ip, now); // 成功进入限频（防进出 churn 广播放大，见 joinBuckets 注释）
     if (joinWait) { joinRateRejected++;
@@ -1282,8 +1338,10 @@ function handle(p, msg) {
     p.x = num(m.x, -12000, 12000) ? m.x : 0; p.y = num(m.y, -50, 500) ? m.y : 0;
     p.z = num(m.z, -12000, 12000) ? m.z : 0; p.ry = num(m.ry, -7, 7) ? m.ry : 0;
     // hello 可带 st 打包码或 mode/veh/color；旧客户端不带 -> 步行，非法 -> 步行
-    const hs = m.st !== undefined ? parseStateCode(m.st) : parseStateObj(m);
+    let hs = m.st !== undefined ? parseStateCode(m.st) : parseStateObj(m);
+    if (hs.mode === 'pass') hs = { ...WALK_STATE }; // 乘客状态只能由服务器座位表产生，客户端自报一律步行
     p.mode = hs.mode; p.veh = hs.veh; p.color = hs.color;
+    p.look = validLook(m.look); p.lookAt = 0; // 定制形象打包码（老客户端缺字段 -> null）
     // 移动校验以 hello 位置为锚点：预算与传送令牌满额起步
     p.moveBudget = Math.max(MOVE.minBudget, allowedSpeed(hs) * MOVE.budgetSec);
     p.tpTokens = MOVE.tpCapacity; p.moveAt = now; p.moveRejectAt = 0; p.moveCand = null;
@@ -1291,15 +1349,16 @@ function handle(p, msg) {
     players.set(p.id, p); gridAdd(p);
     const near = [...nearIds(p)].map(id => pub(players.get(id)));
     p.seen = new Set(near.map(q => q[0]));
-    send(p, { t: 'welcome', id: p.id, name: p.name, online: players.size, players: near,
-      ...(p.me ? { proto: PROTO, account: { name: p.me.name, uid: p.me.uid, ...(id.key ? { key: id.key } : {}) } } : {}) });
+    if (p.mode === 'drive') party.onPos(p); // 进城就在开车：先登记共享车，welcome 才带得上
+    send(p, { t: 'welcome', id: p.id, name: p.name, online: players.size, players: near, cars: party.carsNear(p),
+      ...(p.me ? { proto: PROTO, account: { name: p.me.name, uid: p.me.uid, ...(id.key ? { key: id.key } : {}) }, cloud: cloudView(p.me) } : {}) });
     if (p.closed || p.gone) return; // welcome 触发慢消费者断开：不再给附近玩家加幽灵 seen/join
     if (p.me) { const changed = friends.arrive(p.me, p.id, m.friends);
       sendFriends(p.me); changed.forEach(sendFriends); tellFriends(p.me, true); }
     for (const id of p.seen) { if (p.closed || p.gone) return;
       const q = players.get(id);
       if (q && !q.closed && !q.gone) { q.seen.add(p.id); send(q, { t: 'join', player: pub(p) }); } }
-    broadcastChat({ t: 'sys', text: `${p.name} 进入了洛阳（在线 ${players.size}）` });
+    broadcastChat({ t: 'sys', online: players.size, text: `${p.name} 进入了洛阳（在线 ${players.size}）` });
     return;
   }
 
@@ -1313,13 +1372,20 @@ function handle(p, msg) {
       ry = Number.isInteger(m.p[3]) ? m.p[3] / 100 : undefined;
       st = m.p.length === 5 ? parseStateCode(m.p[4]) : { ...WALK_STATE }; // 缺字段/超长元组 -> 步行
     } else { x = m.x; y = m.y; z = m.z; ry = m.ry; st = parseStateObj(m); }
+    if (st.mode === 'pass') st = { ...WALK_STATE }; // 同上，防自报乘客借驾车速度上限
     if (!num(x, -12000, 12000) || !num(z, -12000, 12000) || !num(y, -50, 500)) return;
-    if (!moveCheck(p, x, z, st, now)) return; // 超速/刷传送：丢弃该包，不断线，广播不见被拒位置
-    p.x = x; p.y = y; p.z = z; if (num(ry, -7, 7)) p.ry = ry;
-    p.mode = st.mode; p.veh = st.veh; p.color = st.color;
-    p.dirty = true;
+    if (party.isPassenger(p)) { // 乘客位置由服务器按驾驶员车辆算，上报坐标不采用（防乘客瞬移）
+      const r = party.riding.get(p.id), d = players.get(r.driver);
+      if (d) party.syncPassenger(p, d, r.seat);
+    } else {
+      if (!moveCheck(p, x, z, st, now)) return; // 超速/刷传送：丢弃该包，不断线，广播不见被拒位置
+      p.x = x; p.y = y; p.z = z; if (num(ry, -7, 7)) p.ry = ry;
+      p.mode = st.mode; p.veh = st.veh; p.color = st.color;
+      p.dirty = true;
+      party.onPos(p); // 驾驶员动了同步乘客；驾驶员下车请乘客下车
+    }
     const k = cellKey(p.x, p.z);
-    if (k !== p.cell) { gridRemove(p); gridAdd(p); refreshSeen(p); }
+    if (k !== p.cell) { gridRemove(p); gridAdd(p); refreshSeen(p); party.syncCars(p); } // 跨格补发附近共享车
   } else if (m.t === 'chat') {
     const raw = cleanChatText(m.text); // 剥双向/零宽等不可见字符，纯不可见返回空（见 cleanChatText）
     if (!raw) return;
@@ -1398,7 +1464,18 @@ function handle(p, msg) {
       send(target, { t:'intimacy', action:m.action, from:p.id, name:p.name, result:seen(other) });
   } else if (m.t === 'friend') {
     handleFriend(p, m); // {t:'friend',action:'add'|'accept'|'decline'|'remove',who:UID 或名字}
-  } else if (m.t === 'ping') send(p, { t: 'pong', ts: m.ts });
+  } else if (m.t === 'cloud_put' || m.t === 'cloud_get') {
+    handleCloud(p, m, now);
+  } else if (m.t === 'password') {
+    handlePassword(p, m);
+  } else if (m.t === 'look') { // 定制形象变化：校验范围+限频，只同步外观，广播给附近玩家
+    const code = validLook(m.code);
+    if (code !== null && code !== p.look && now - (p.lookAt || 0) >= 250) {
+      p.look = code; p.lookAt = now;
+      for (const id of p.seen) { const q = players.get(id); if (q && !q.closed && !q.gone) send(q, { t: 'look', id: p.id, code }); }
+    }
+  } else if (m.t.startsWith('ride_') || m.t.startsWith('game_') || m.t.startsWith('car_')) party.handle(p, m);
+  else if (m.t === 'ping') send(p, { t: 'pong', ts: m.ts });
 }
 function refreshSeen(p) {
   const near = nearIds(p);
@@ -1419,18 +1496,20 @@ function refreshSeen(p) {
 }
 function drop(p) {
   if (!p.authed || p.gone) return; p.gone = true;
+  party.drop(p); // 乘客腾座 / 驾驶员下线请乘客下车 / 对局判负（须在删 players 前通知对方）
   gridRemove(p); players.delete(p.id);
   if (p.me) { friends.leave(p.me, p.id); tellFriends(p.me, false); }
   // 快照迭代：send(leave) 触发对方慢消费者断开会嵌套 drop 并改 p.seen，
   // 快照保证每个成员的 seen 清理都执行到（已终局者 send 自动跳过）
   for (const id of [...p.seen]) { const q = players.get(id); if (q) { q.seen.delete(p.id); send(q, { t: 'leave', id: p.id }); } }
   p.seen.clear();
-  broadcastChat({ t: 'sys', text: `${p.name} 离开了洛阳（在线 ${players.size}）` });
+  broadcastChat({ t: 'sys', online: players.size, text: `${p.name} 离开了洛阳（在线 ${players.size}）` });
 }
 
 // 10Hz：把每个玩家附近脏位置合并成一包下发（协议 v2 元组，见上）
 // 每条目每 tick 只序列化一次，按收件人 seen 拼接，避免同一条目重复 stringify 数百次
 setInterval(() => {
+  party.tick(Date.now()); // 空共享车过期清理（规则见 party.mjs）
   const dirty = [...players.values()].filter(p => p.dirty);
   if (!dirty.length) return;
   for (const q of dirty) q._tuple = stateTuple(q);
@@ -1478,6 +1557,7 @@ function adminStatusPayload() {
     leaderboard: { file: !!CFG.leaderboardFile, ...leaderboard.stats,
       entries: [...leaderboard.boards.values()].reduce((s, b) => s + b.size, 0) },
     accounts: { count: accounts.size, online: friends.sessions.size, file: !!accounts.store.file, ...accounts.stats },
+    cloud: { file: !!cloud.store.dir, bytes: cloud.store.total, corrupt: cloud.store.corrupt || 0, ...cloud.stats },
     outboundQueued, outboundQueuedMax,
     counters: { moveRejected, unauthRejected, helloTimeouts, handshakeRejected,
       authFailures, authLocks, authRateRejected,
@@ -1681,7 +1761,7 @@ server.on('upgrade', (req, socket, head) => {
   }
   if (!wsAccept(req, socket)) return;
   const p = { id: nextId++, socket, ip, authed: false, unauthCounted: true, helloTimer: null,
-    name: '', me: null, x: 0, y: 0, z: 0, ry: 0, mode: 'walk', veh: 0, color: 0, cell: '', seen: new Set(),
+    name: '', me: null, x: 0, y: 0, z: 0, ry: 0, mode: 'walk', veh: 0, color: 0, look: null, lookAt: 0, cell: '', seen: new Set(),
     bucket: [], rate: null, dirty: false, gone: false, closed: false, lastSeen: Date.now(),
     recent: [], lastReport: 0, adminFails: 0, lastMuteNotice: 0,
     moveBudget: 0, tpTokens: 0, moveAt: 0, moveRejectAt: 0, moveCand: null };
@@ -1817,6 +1897,7 @@ const sweep = setInterval(() => {
     // 与「超硬上限断开」口径不符。现 sweep 周期复查：超限即 evictSlow；
     // 队列在 sweep 间隔内排空回落到硬上限以下者不误断（短暂卡顿恢复）。
     if (!p.closed && p.socket.writableLength > OUTBOUND_HARD) { evictSlow(p); continue; }
+    if (p.xfer && !p.xfer.saving && p.xfer.stale(now, cloud.limits)) { const id = p.xfer.id; p.xfer = null; cloudAck(p, id, { ok: false, code: 'cloud_bad' }); } // 存档传到一半没动静：放掉攥着的内存
     if (now - p.lastSeen > HEARTBEAT_TIMEOUT_MS) {
       heartbeatTimeouts++; p.closed = true;
       try { p.socket.destroy(); } catch {} drop(p);
