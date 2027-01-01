@@ -16,6 +16,7 @@ import { Accounts, Buckets, openStore, parseUid, pwProblem, ERROR_TEXT, PROTO } 
 import { Friends } from './friends.mjs';
 import { CloudSaves, Upload, Download, openSaves, CLOUD_TEXT } from './cloudsave.mjs';
 import { Party, validLook } from './party.mjs'; // 同车乘客 + 小游戏 + 定制形象/共享车（2027-01-01 Muse施工，非Opus）
+import { MahjongRooms } from './mahjong.mjs'; // 麻将四人房间（河南推倒胡，纯内存）
 const intimacy = new IntimacySystem(); // 亲密值：身份一律用 UID（见 bondId），数值仍只在内存里，重启清零
 
 const STARTED_AT = Date.now();
@@ -756,6 +757,7 @@ function rateNotice(p, kind, retryAfterMs, now) { // 超限提示限频，防提
 
 const players = new Map();   // id -> player
 const party = new Party({ players, send, byUid: uid => sessionOf(uid) }); // 同车/小游戏，纯内存
+const mahjong = new MahjongRooms({ players, send, byUid: uid => sessionOf(uid), busy: p => party.busy(p) }); // 麻将房间
 // 排行榜（2026-12-30 Muse施工，非Opus）：身份=昵称基名等价键（后缀连接同人），
 // 成绩客户端上报+服务端合理性校验，防刷边界见 LEADERBOARD.md；文件可选默认纯内存
 const leaderboard = new Leaderboard({ file: CFG.leaderboardFile });
@@ -1353,6 +1355,8 @@ function handle(p, msg) {
     send(p, { t: 'welcome', id: p.id, name: p.name, online: players.size, players: near, cars: party.carsNear(p),
       ...(p.me ? { proto: PROTO, account: { name: p.me.name, uid: p.me.uid, ...(id.key ? { key: id.key } : {}) }, cloud: cloudView(p.me) } : {}) });
     if (p.closed || p.gone) return; // welcome 触发慢消费者断开：不再给附近玩家加幽灵 seen/join
+    mahjong.rejoin(p); // 麻将断线重连回座（同账号接管席位还给本人）
+    party.rejoinDdz(p); // 斗地主断线重连回座（同 uid 换绑新会话）
     if (p.me) { const changed = friends.arrive(p.me, p.id, m.friends);
       sendFriends(p.me); changed.forEach(sendFriends); tellFriends(p.me, true); }
     for (const id of p.seen) { if (p.closed || p.gone) return;
@@ -1475,6 +1479,7 @@ function handle(p, msg) {
       for (const id of p.seen) { const q = players.get(id); if (q && !q.closed && !q.gone) send(q, { t: 'look', id: p.id, code }); }
     }
   } else if (m.t.startsWith('ride_') || m.t.startsWith('game_') || m.t.startsWith('car_')) party.handle(p, m);
+  else if (m.t.startsWith('mj_')) mahjong.handle(p, m);
   else if (m.t === 'ping') send(p, { t: 'pong', ts: m.ts });
 }
 function refreshSeen(p) {
@@ -1496,7 +1501,7 @@ function refreshSeen(p) {
 }
 function drop(p) {
   if (!p.authed || p.gone) return; p.gone = true;
-  party.drop(p); // 乘客腾座 / 驾驶员下线请乘客下车 / 对局判负（须在删 players 前通知对方）
+  party.drop(p); mahjong.drop(p); // 乘客腾座 / 对局判负 / 麻将断线 AI 接管（须在删 players 前通知对方）
   gridRemove(p); players.delete(p.id);
   if (p.me) { friends.leave(p.me, p.id); tellFriends(p.me, false); }
   // 快照迭代：send(leave) 触发对方慢消费者断开会嵌套 drop 并改 p.seen，
