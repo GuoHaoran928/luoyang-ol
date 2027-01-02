@@ -9,8 +9,10 @@
 //   {t:'ride_leave'}                            主动下车
 //   {t:'game_invite', to:会话id} 或 {toUid}     邀请任意球对决
 //   {t:'game_reply', from:邀请者会话id, accept} 回应邀请
-//   {t:'game_move', kind:'shot', aim,power,curve,height}   罚球（各 -1..1 / 0..1）
+//   {t:'game_move', kind:'shot', aim,power,curve,height}   罚球（aim/curve ±1.2，power/height 0..1.2）
 //   {t:'game_move', kind:'keeper', x,dive}                  守门（各 -1..1）
+//   {t:'game_move', kind:'bb_in', x,z,b,q,h}    篮球斗牛的摇杆与按键：x/z 方向（长度 ≤1），b 键位 0..7，
+//                                               q 客户端第几步（只增不减），h 松开投篮键时量到的按住秒数（可缺）
 //   {t:'game_move', kind:'rematch'}             结算后再来一局（双方都点才开）
 //   {t:'game_leave'}                            退出对局（判负）
 // 协议（服务器 -> 客户端）：
@@ -18,7 +20,9 @@
 //   ride_fail  {reason}                                       上车没成（中文原因）
 //   ride_eject {x,y,z,ry,reason}                              被请下车，落点为车侧
 //   game_invite{from,name}                                    收到邀请
-//   game_state {phase,players,shooter,keeper,kick,wall,last,winner,reason}
+//   game_state {phase,players,shooter,keeper,kick,wall,ws,last,winner,reason}   ws=人墙形状
+//   game_sync  {id,s,a,o,e}                                   篮球斗牛快照，约每 66 毫秒一条：s 比赛状态（SB_CORE.snap），
+//                                                             a=[已处理到客户端第几步, 之后又走了几步]，o 对手此刻的输入，e 这段时间的事件
 //   game_fail  {reason}                                       邀请/操作没成
 //
 // ---- 定制形象 + 共享车辆实体（2027-01-01 Muse 施工，非 Opus）----
@@ -53,10 +57,13 @@ export const SEATS = [ // 乘客座位本地偏移 [x,z]（驾驶员在 [+.36,-.
 export const SEAT_NAMES = ['副驾', '后排右', '后排左'];
 const RIDE_DIST = 10;          // 上车距离上限（米，水平）
 const KICKS_EACH = 5;          // 每人罚球数
-export const GAME_NAMES = { freekick: '任意球对决', billiards: '台球对决', basketball: '篮球投篮对决', badminton: '羽毛球对决', pingpong: '乒乓球对决', doudizhu: '斗地主' };
-// 篮球双人：轮流投篮，每人 10 球，投篮点顺序双方相同（与客户端 BK.core.SPOTS 的 id 对应）
-export const BB_SPOTS = ['ft', 'rm', 'rc', 'tp', 'lc', 'ft', 'lm', 'lc', 'tp', 'rc'];
-export const BB_POINTS = { ft: 2, rm: 2, lm: 2, rc: 3, lc: 3, tp: 3, rw: 3, lw: 3 };
+export const GAME_NAMES = { freekick: '任意球对决', billiards: '台球对决', basketball: '篮球斗牛', badminton: '羽毛球对决', pingpong: '乒乓球对决', doudizhu: '斗地主' };
+// 篮球斗牛：服务器按 1/60 秒一步推进，33 毫秒醒一次，每 4 步发一次快照
+const BB_TICK = 33, BB_SYNC = 4;
+const BB_RATE = 24;            // 每人每秒最多收几条输入（客户端自己封顶 19 条）
+const BB_QUEUE = 12;           // 每人最多排队几条，一步消化一条，按下和松开不会被合并掉
+const BB_STALE = 45;           // 连续这么多步没有新输入就当摇杆松开（断流时人不会一直跑）
+const BB_COSMETIC = new Set(['drib', 'rim', 'board', 'floor', 'land', 'bump']); // 客户端自己推得出来的声响，不占流量
 const INVITE_TTL = 30000;      // 邀请有效期
 const INVITE_COOLDOWN = 3000;  // 同一人两次邀请最小间隔
 const MOVE_GAP = 120;          // party 消息最小间隔（毫秒），防刷
@@ -64,26 +71,42 @@ const MOVE_GAP = 120;          // party 消息最小间隔（毫秒），防刷
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const fin = v => typeof v === 'number' && Number.isFinite(v);
 
-// 确定性判罚：同一组参数永远同一结果，客户端 party.js 有逐字一致的副本（单人练习用）。
-// shot.aim -1..1 目标横向（球门半宽为 1），curve -1..1 弧线弯曲，height 0..1，power 0..1。
-// keeper.x -1..1 站位，dive -1..1 扑救方向。wall 为人墙中心横向位置（-0.55..0.55）。
-export function resolveKick(shot, keeper, wall) {
-  const gx = shot.aim + shot.curve * 0.3;          // 弧线把落点横向带偏
-  const gy = 0.12 + shot.height * 0.95;            // 落点高度（球门高为 1）
-  if (Math.abs(gx) > 1 || gy > 1) return 'miss';   // 打飞 / 偏出
-  if (shot.power < 0.18) return 'wall';            // 力道太小，球到不了门前
-  if (Math.abs(gx - wall) < 0.3 && gy < 0.55) return 'wall'; // 撞人墙（挑高可越过）
-  const cover = keeper.x + keeper.dive * 0.45;     // 扑救覆盖中心
-  const reach = 0.34 + Math.abs(keeper.dive) * 0.12 - Math.max(0, shot.power - 0.7) * 0.25;
-  if (Math.hypot(gx - cover, (gy - 0.42) * 1.15) < reach) return 'saved';
-  return 'goal';
+// ---- 任意球判罚 ---- 下面这段与客户端 party.js 逐字一致（hidden_files/…/tools/sync-core.mjs 负责抄，party-test.mjs 比对）
+//FK-RULE-BEGIN
+/* 任意球判罚核心：客户端 party.js 与服务器 party.mjs 逐字一致，改这里必须两边同改（party-test.mjs 会比对）。
+   单位米、秒：球门线 z=0，罚球点在 +z，x 向右，y 向上。出手参数 aim/curve −1…1、power/height 0…1（协议不变）。
+   球路是解析曲线（前段近匀速走直、末段下坠，侧鼓先出去再落回），画面上的引导线、飞行和这里用的是同一个函数，线画到哪球就到哪。 */
+const FK={half:3.6,top:2.9,r:.116,bx:-.216,bz:19.42,zw:10.27,bow:2.7,men:[3,4,4,4,5,5],near:9.2,far:11.2,head:1.86,side:.33,
+  /* 过门线高度 → 过人墙处高度（米）：想过人墙就得挑得高，末段才坠得下来 */
+  loft:[[.16,.45],[.3,.85],[.55,1.25],[.85,1.62],[1.25,2.05],[1.8,2.56],[2.42,2.78],[2.7,2.9],[3.15,3.05],[4.2,3.6]]};
+function fkRng(seed){let a=seed>>>0;return()=>{a=(a+0x6d2b79f5)>>>0;let t=a;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return((t^(t>>>14))>>>0)/4294967296;};}
+/* 人墙中心瞄着球门的哪儿（−0.55…0.55）：由对局种子和第几球确定，双方看到同一堵墙 */
+function wallOf(seed,kick){let h=(seed^Math.imul(kick+1,0x9e3779b1))>>>0;h=Math.imul(h^(h>>>15),0x85ebca6b)>>>0;return(h%1101)/1000-.55;}
+/* 人墙每球都换：n 人数，d 离球多远，gap 人距，at 第几人后面留缝（0 不留）、hole 缝多宽，jump 跳多高、delay 何时跳，lazy 哪个忘了跳（−1 没有） */
+function wallShape(seed,kick){const q=fkRng(Math.imul(seed^Math.imul(kick+1,0x9e3779b1),0x85ebca6b)^(kick*7919)),v=(a,b)=>Math.round((a+(b-a)*q())*1000)/1000,n=FK.men[Math.floor(q()*FK.men.length)],at=q()<.4?1+Math.floor(q()*(n-1)):0;
+  return{n,d:v(FK.near,FK.far),gap:v(.45,.53),at,hole:at?v(.28,.48):0,jump:v(.3,.52),delay:v(.02,.18),lazy:q()<.22?Math.floor(q()*n):-1};}
+const wallManX=(w,wall,i)=>FK.bx+(wall*FK.half-FK.bx)*w.d/FK.bz-((w.n-1)*w.gap+w.hole)/2+i*w.gap+(w.at&&i>=w.at?w.hole:0);
+/* 出手参数 → 球路。T 飞行秒数；u 从 0（罚球点）到 1（门线） */
+function fkPath(shot){const gx=shot.aim+shot.curve*.3,gy=.12+shot.height*.95,tx=gx*FK.half,ty=Math.max(FK.r,gy*FK.top),L=FK.loft;let i=1;while(i<L.length-1&&ty>L[i][0])i++;
+  const yw=Math.max(FK.r,L[i-1][1]+(L[i][1]-L[i-1][1])*(ty-L[i-1][0])/(L[i][0]-L[i-1][0])),uw=(FK.bz-FK.zw)/FK.bz,dy=ty-FK.r,f=Math.min(1,Math.max(0,(shot.power-.2)/.8));
+  return{T:1.2-.4*f,kmh:60+35*f,x0:FK.bx,dx:tx-FK.bx,bow:shot.curve*FK.bow/.3121,dy,loft:Math.max(.25,(yw-FK.r-dy*uw)/(uw-uw*uw*uw))};}
+const fkAt=(l,u)=>({x:l.x0+l.dx*u+l.bow*(u-Math.pow(u,2.4)),y:FK.r+l.dy*u+l.loft*(u-u*u*u),z:FK.bz*(1-u)});
+/* 球过人墙那一刻撞不撞人：返回第几个人，没撞到是 −1。人跳起来时头顶更高，脚下也会漏 */
+function wallHit(shot,wall,w){const l=fkPath(shot),u=w.d/FK.bz,p=fkAt(l,u),t=u*l.T;
+  for(let i=0;i<w.n;i++){if(Math.abs(p.x-wallManX(w,wall,i))>=FK.side)continue;const h=i===w.lazy?.07:w.jump,k=(t-w.delay)/(2*Math.sqrt(2*h/9.8)),up=k>0&&k<1?h*4*k*(1-k):0;if(p.y<FK.head+up&&p.y+FK.r>up)return i;}
+  return-1;}
+/* keeper.x −1…1 站位，dive −1…1 扑救；扑得着的范围是以 (x+dive×0.45, 0.42) 为心的一片。没给人墙形状 w（旧客户端、旧存档）就按原来的固定宽度算 */
+const fkReach=(dive,power)=>.34+Math.abs(dive)*.12-Math.max(0,power-.7)*.25;
+function resolveKick(shot,keeper,wall,w){
+  const gx=shot.aim+shot.curve*.3,gy=.12+shot.height*.95;
+  if(w&&shot.power>=.18&&wallHit(shot,wall,w)>=0)return'wall';
+  if(Math.abs(gx)>1||gy>1)return'miss';
+  if(shot.power<.18)return'wall';
+  if(!w&&Math.abs(gx-wall)<.3&&gy<.55)return'wall';
+  return Math.hypot(gx-keeper.x-keeper.dive*.45,(gy-.42)*(gy<.42?.9:1.15))<fkReach(keeper.dive,shot.power)?'saved':'goal';
 }
-// 人墙位置由对局种子 + 第几球确定，双方看到同一堵墙
-export function wallOf(seed, kick) {
-  let h = (seed ^ Math.imul(kick + 1, 0x9e3779b1)) >>> 0;
-  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b) >>> 0;
-  return ((h % 1101) / 1000 - 0.55);
-}
+//FK-RULE-END
+export { resolveKick, wallOf, wallShape };
 
 // 本地偏移 -> 世界坐标（与客户端 three.js rotation.y 同口径：
 // x' = x*cos(ry)+z*sin(ry)，z' = -x*sin(ry)+z*cos(ry)）
@@ -209,6 +232,176 @@ aiSwing(o){const C=PP_CORE,cl=C.cl,seat=o.seat===1?1:0,k=cl(C.num(o.skill,.55),0
 over:(a,b,n)=>{const h=Math.max(a,b),d=Math.abs(a-b);return h>=n&&(n<5||d>=2);}
 };
 //PP-CORE-END
+
+// ---- 篮球斗牛 ---- 下面这段与客户端 basketball.js 逐字一致（sync-core.mjs 负责抄，party-test.mjs 比对）
+//SB-CORE-BEGIN
+/* 1v1 斗牛核心：客户端 basketball.js 与服务器 party.mjs 逐字一致，改这里必须两边同改（sync-core.mjs 负责抄，party-test.mjs 比对）。
+   不碰 DOM、不读时钟、不用三角函数：给同样的状态和输入就走出同样的下一步。单机由本地推进，联机由服务器推进、客户端拿它做预测。
+   单位米、秒，每步 1/60 秒。篮筐在 (0, 3.05, 1.575)，z 朝中线，x 朝右（从弧顶看篮筐）。
+   输入 {x,z,b,h}：x/z 是移动方向（长度 0…1，场地坐标）；b 是按住的键：1 加速或贴防，2 投篮或起跳，4 变向或抢断；h 是松开投篮键时客户端量到的按住时长（秒）。 */
+const SB_CORE=(()=>{
+const{abs,min,max,sqrt,round}=Math,cl=(v,a,b)=>v<a?a:v>b?b:v,sat=v=>v<0?0:v>1?1:v,mix=(a,b,t)=>a+(b-a)*t,len=(x,z)=>sqrt(x*x+z*z),fin=Number.isFinite,H=1/60,G=9.8;
+const K={TO:11,TIME:180,SHOT:14,RY:3.05,RZ:1.575,RIN:.225,RC:.234,RB:.009,R:.12,FACE:1.2,BX:.9,BY0:2.9,BY1:3.95,W:7.5,L:14,TP:6.75,COR:6.6,BODY:.74,
+  T1:.42,T2:.46,AUTO:.72,TAP:.14,RUN:4.2,DASH:5.75,DRUN:4.5,DDASH:5.9};
+/* 动作：0 走动 1 跳投 2 上篮 3 起跳（盖帽、抢板） 4 抢断 5 变向 6 失位 7 出手后 8 假动作 */
+const A={MOVE:0,SHOT:1,LAY:2,JUMP:3,STEAL:4,CROSS:5,STUN:6,AFTER:7,FAKE:8};
+const PH={CHECK:0,LIVE:1,DEAD:2,OVER:3}; // 准备发球、进行中、死球、结束
+const rnd=S=>{S.r=S.r+0x6D2B79F5|0;let t=Math.imul(S.r^S.r>>>15,1|S.r);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};
+const ev=(S,k,o)=>{if(S.ev.length<64)S.ev.push({k,...o});};
+const isThree=(x,z)=>z<K.RZ+1.4151?abs(x)>K.COR:len(x,z-K.RZ)>K.TP;
+const rimD=P=>len(P.x,P.z-K.RZ);
+/* 发球点轮着换：弧顶、右侧、左侧，都在三分线外；防守人站在持球人和篮筐之间 */
+const SPOT=[[0,1],[.5,.866],[-.5,.866]];
+const spots=(po,off)=>{const q=SPOT[po%3],a=[q[0]*7.5,K.RZ+q[1]*7.5],b=[q[0]*5.75,K.RZ+q[1]*5.75];return off===0?[a,b]:[b,a];};
+const mkP=()=>({x:0,z:9,vx:0,vz:0,fx:0,fz:-1,y:0,vy:0,a:0,t:0,st:1,cb:0,cj:0,cx:0,h:1,dp:0,pb:0,hd:-1,v0:0,p3:0,lx:0,lz:0,sd:0,gt:0,gy:1.2,tap:0});
+const mkB=()=>({m:0,o:0,x:0,y:1,z:9,vx:0,vy:0,vz:0,t:0,by:-1,pts:0,rim:0,bd:0,in:0,up:0,lt:0,sx:0,sy:0,sz:0});
+function mk(seed,o={}){const S={n:0,r:seed|0,ph:0,t:0,clock:o.time??K.TIME,to:o.to??K.TO,sc:K.SHOT,ot:0,off:0,clr:0,po:-1,nx:0,win:-1,score:[0,0],p:[mkP(),mkP()],b:mkB(),ev:[],pred:false};
+  const f=o.first?1:0;check(S,f);spots(S.po,f).forEach((q,i)=>{S.p[i].x=q[0];S.p[i].z=q[1];});S.t=1.6;S.ev=[];return S;}
+/* 发球：持球人在三分线外，双方站定再开打 */
+function check(S,off){const b=S.b;S.ph=PH.CHECK;S.t=.9;S.off=off;S.clr=0;S.sc=K.SHOT;S.po++;Object.assign(b,{m:0,o:off,vx:0,vy:0,vz:0,t:0,rim:0,bd:0,in:0,up:0,lt:off});
+  for(const P of S.p)Object.assign(P,{vx:0,vz:0,y:0,vy:0,a:0,t:0,cb:0,cj:0,cx:0,h:1,dp:0,hd:-1,gt:0,st:min(1,P.st+.35)});ev(S,'check',{i:off});}
+const dead=(S,to,t)=>{S.ph=PH.DEAD;S.t=t;S.nx=to;};
+function over(S){S.ph=PH.OVER;S.t=0;S.win=S.score[0]===S.score[1]?-1:S.score[0]>S.score[1]?0:1;ev(S,'over',{i:S.win});}
+const won=S=>S.score[0]>=S.to||S.score[1]>=S.to||S.ot&&S.score[0]!==S.score[1];
+function turnover(S,to,why){if(S.pred)return;dead(S,to,1.25);ev(S,'turn',{w:why,i:to});}
+/* 计分按街头规则：三分线里 1 分、线外 2 分，先到 11 分。打手犯规简化：直接记 1 分，球权不变，重新发球 */
+function foul(S,i){if(S.pred)return;S.score[1-i]++;ev(S,'foul',{i});if(won(S))over(S);else dead(S,1-i,1.6);}
+
+/* ── 防守干扰与绿区 ── 贴得越近、挡得越正、跳得起来，干扰越大；绿区随之变窄 */
+function contest(S,i){const P=S.p[i],D=S.p[1-i],dx=D.x-P.x,dz=D.z-P.z,d=len(dx,dz),r=rimD(P)||1e-6,f=d<1e-6?1:(dx*-P.x+dz*(K.RZ-P.z))/(d*r),q=sat((2.15-d)/1.35)*(f>.2?1:f>-.4?.62:.3);return q*(D.a===A.JUMP&&D.y>.1?1:D.a===A.STUN?.15:.6);}
+const green=(S,i)=>{const P=S.p[i],lay=P.a===A.LAY,d=rimD(P),base=lay?.078:P.p3?mix(.030,.018,sat((d-7.4)/2.2)):.048;return max(.011,base*(1-.62*contest(S,i))*(1-.22*sat(P.v0/K.DASH))*(.78+.22*sat(P.st/.35)));};
+const ideal=P=>P.a===A.LAY?K.T2:K.T1;
+
+/* ── 球在手里的位置 ── 画面上的手跟着这里走 */
+function held(S,i){const P=S.p[i],rx=-P.fz,rz=P.fx,t=P.t;let s,f,y;
+  const dr=()=>{const u=abs(2*P.dp-1);return.12+.79*u*(2-u);};
+  if(P.a===A.SHOT){const a=sat(t/.16),b=sat((t-.16)/.2);s=mix(.14,.07,a);f=mix(mix(.34,.30,a),.2,b);y=mix(mix(1.1,.98,a),2.33,b*b*(3-2*b))+P.y;}
+  else if(P.a===A.LAY){const b=sat((t-.16)/.24);s=.16*P.h;f=mix(.3,.38,b);y=mix(1.05,2.4,b*b*(3-2*b))+P.y;}
+  else if(P.a===A.FAKE){const b=sat(t/.13)*(1-sat((t-.2)/.14));s=.07;f=.28;y=mix(1.08,1.85,b);}
+  else if(P.a===A.CROSS){const k=sat(t/.22);s=.38*P.h*(2*k-1);f=.44;y=.12+.6*abs(2*k-1);}
+  else if(P.y>0){s=0;f=.16;y=P.y+2.05;}
+  else{s=.38*P.h;f=.27+.02*len(P.vx,P.vz);y=dr();const g=sat(P.gt/.3);if(g>0){s=mix(s,0,g);f=mix(f,.3,g);y=mix(y,P.gy,g*g*(3-2*g));}}
+  return[P.x+rx*s+P.fx*f,y,P.z+rz*s+P.fz*f];}
+
+/* ── 人 ── */
+function turn(P,x,z,k){const l=len(x,z);if(l<1e-4)return;x/=l;z/=l;if(x*P.fx+z*P.fz<-.92){const q=x*-P.fz+z*P.fx<0?-1:1;x=-P.fz*q;z=P.fx*q;}const nx=P.fx+(x-P.fx)*k,nz=P.fz+(z-P.fz)*k,q=len(nx,nz)||1;P.fx=nx/q;P.fz=nz/q;}
+const push=(P,tx,tz,a)=>{const dx=tx-P.vx,dz=tz-P.vz,l=len(dx,dz),m=a*H;if(l<=m){P.vx=tx;P.vz=tz;}else{P.vx+=dx/l*m;P.vz+=dz/l*m;}};
+const act=(P,a)=>{P.a=a;P.t=0;};
+const stun=(P,s)=>{act(P,A.STUN);P.sd=s;P.hd=-1;};
+function startShot(S,i,mv){const P=S.p[i],d=rimD(P)||1e-6,to=(P.vx*-P.x+P.vz*(K.RZ-P.z))/d;if(S.clr){ev(S,'need',{i});return;}
+  P.v0=mv;P.hd=-1;P.tap=0;P.p3=isThree(P.x,P.z)?1:0;const lay=!P.p3&&P.z>K.FACE+.1&&(d<1.75||d<3.25&&to>1.5);act(P,lay?A.LAY:A.SHOT);P.gt=0;
+  if(lay){let ux=P.x/d,uz=(P.z-K.RZ)/d;if(uz<-.1){uz=-.1;const q=len(ux,uz);ux/=q;uz/=q;}P.lx=ux*.95;P.lz=max(K.RZ+uz*.95,1.5);P.h=P.x>.15?1:P.x<-.15?-1:P.h;}ev(S,'up',{i,lay:lay?1:0});}
+function startCross(S,i,ix,iz){const P=S.p[i],D=S.p[1-i],gx=-P.x,gz=K.RZ-P.z,g=len(gx,gz)||1e-6,rx=-gz/g,rz=gx/g;let s=ix*rx+iz*rz;s=abs(s)>.25?(s>0?1:-1):-P.h;const fw=sat((ix*gx+iz*gz)/g)*.55;let dx=rx*s+gx/g*fw,dz=rz*s+gz/g*fw;const l=len(dx,dz);dx/=l;dz/=l;
+  P.h=s;act(P,A.CROSS);P.cx=.6;P.st=max(0,P.st-.09);P.gt=0;P.lx=dx;P.lz=dz;P.vx=dx*6.3;P.vz=dz*6.3;ev(S,'cross',{i});
+  /* 防守人正往反方向冲，或者正伸手掏球：一下就被晃开 */
+  const d=len(D.x-P.x,D.z-P.z),v=D.vx*dx+D.vz*dz;if(!S.pred&&d<1.5&&D.y<=0&&(D.a===A.STEAL||v<-2.3||rnd(S)<.05)){stun(D,D.a===A.STEAL?.75:.55);ev(S,'ankle',{i:1-i});}}
+function player(S,i,I){const P=S.p[i],D=S.p[1-i],b=S.b,has=b.m===0&&b.o===i,opp=b.m===0&&b.o===1-i;let ix=fin(I.x)?cl(I.x,-1,1):0,iz=fin(I.z)?cl(I.z,-1,1):0;const il=len(ix,iz);if(il>1){ix/=il;iz/=il;}
+  const B=I.b|0,dn=B&~P.pb,sp=!!(B&1)&&P.st>.04;P.pb=B;let mv=len(P.vx,P.vz);P.t+=H;P.cb-=H;P.cj-=H;P.cx-=H;if(P.gt>0)P.gt-=H;
+  P.st=cl(P.st+H*(sp&&mv>3?-.15:mv<1.2?.17:.1),0,1);
+  if(P.a===A.MOVE){if(has){if(dn&2&&P.y<=0)startShot(S,i,mv);else if(dn&4&&P.cx<=0&&P.y<=0)startCross(S,i,ix,iz);}
+    else if(dn&2&&P.cj<=0&&P.y<=0){act(P,A.JUMP);P.vy=3.35;P.y=.001;P.cj=.95;ev(S,'jump',{i});}
+    else if(dn&4&&P.cb<=0&&P.y<=0){act(P,A.STEAL);P.cb=.75;ev(S,'reach',{i});}}
+  const a=P.a;let tx=0,tz=0,ac=26,fx=0,fz=0,fk=.24;
+  if(a===A.MOVE){let v=has?(sp?K.DASH:K.RUN):(sp?K.DDASH:K.DRUN),ux=ix,uz=iz;if(P.st<.05)v*=.9;
+    /* 贴防：按住就自动滑到持球人和篮筐之间，摇杆仍然能带偏 */
+    if(opp&&sp){const g=rimD(D)||1e-6,k=min(1.05,g*.5),wx=D.x-D.x/g*k+D.vx*.1-P.x,wz=D.z+(K.RZ-D.z)/g*k+D.vz*.1-P.z,w=len(wx,wz),q=min(1,w*3.2)/(w||1);ux=ix*.5+wx*q;uz=iz*.5+wz*q;const u=len(ux,uz);if(u>1){ux/=u;uz/=u;}v=5.2;}
+    if(has&&P.gt>.12)v*=.55;tx=ux*v;tz=uz*v;ac=has?24:28;
+    if(has){const r=rimD(P)||1e-6,l=len(ux,uz),w=l<.15?0:sp?1:.6;fx=ux*w-P.x/r*(1-w);fz=uz*w+(K.RZ-P.z)/r*(1-w);}
+    else if(opp){fx=D.x-P.x;fz=D.z-P.z;}else{fx=b.x-P.x;fz=b.z-P.z;if(len(fx,fz)>3.2&&il>.3){fx=ix;fz=iz;}}}
+  else if(a===A.CROSS){const k=1-sat((P.t-.1)/.18)*.3;tx=P.lx*6.3*k;tz=P.lz*6.3*k;ac=60;fx=P.lx*.6-P.x/(rimD(P)||1);fz=P.lz*.6+(K.RZ-P.z)/(rimD(P)||1);if(P.t>=.27)act(P,A.MOVE);}
+  else if(a===A.LAY&&P.t<K.T2){const q=max(.05,K.T2-P.t);tx=cl((P.lx-P.x)/q,-7,7);tz=cl((P.lz-P.z)/q,-7,7);ac=45;fx=-P.x;fz=K.RZ-P.z;}
+  else if(a===A.SHOT||a===A.FAKE||a===A.LAY||a===A.AFTER){tx=P.y>0?P.vx:0;tz=P.y>0?P.vz:0;ac=P.y>0?0:20;fx=-P.x;fz=K.RZ-P.z;fk=.3;}
+  else if(a===A.JUMP){tx=P.y>0?P.vx:0;tz=P.y>0?P.vz:0;ac=P.y>0?0:18;fx=b.x-P.x;fz=b.z-P.z;if(P.y<=0&&P.t>.1+.06)act(P,A.MOVE);}
+  else if(a===A.STEAL){const k=P.t<.14?2.6:0;tx=P.fx*k;tz=P.fz*k;ac=30;fx=D.x-P.x;fz=D.z-P.z;if(P.t>=.36)act(P,A.MOVE);}
+  else if(a===A.STUN){ac=13;if(P.t>=P.sd)act(P,A.MOVE);}
+  push(P,tx,tz,ac);if(fx||fz)turn(P,fx,fz,fk);
+  /* 离地、落地 */
+  if(a===A.SHOT&&P.t>=.16&&P.t-H<.16&&!(P.hd>=0&&P.hd<K.TAP)){P.vy=2.6;P.y=.001;}
+  if(a===A.LAY&&P.t>=.2&&P.t-H<.2){P.vy=3.3;P.y=.001;}
+  if(P.y>0){P.vy-=G*H;P.y+=P.vy*H;if(P.y<=0){P.y=0;P.vy=0;if(has&&a===A.JUMP){P.gt=.34;P.gy=1.95;P.dp=0;}ev(S,'land',{i});}}
+  /* 松手：h 取客户端量到的按住时长，和服务器自己数的差太多就不信 */
+  if((a===A.SHOT||a===A.LAY)&&P.a===a&&has){if(P.hd<0&&!(B&2)){const h=fin(I.h)&&abs(I.h-P.t)<=.2?I.h:P.t;P.hd=cl(h,0,K.AUTO);}
+    if(a===A.SHOT){if(P.hd>=0&&P.hd<K.TAP){if(P.y<=0){act(P,A.FAKE);ev(S,'fake',{i});}else P.hd=K.TAP;}else if(P.hd>=0&&P.t>=max(P.hd,.27)||P.t>=K.AUTO)shoot(S,i,P.hd>=0?P.hd:K.AUTO);}
+    else if(P.hd>=0&&P.hd<K.TAP){P.tap=1;P.hd=K.T2;}else if(P.hd>=0&&P.t>=max(P.hd,.34)||P.t>=.68)shoot(S,i,P.hd>=0?P.hd:.68);}
+  if(P.a===A.FAKE&&P.t>=.34)act(P,A.MOVE);if(P.a===A.AFTER&&P.y<=0&&P.t>.16)act(P,A.MOVE);
+  P.x+=P.vx*H;P.z+=P.vz*H;const X=K.W-.28;if(P.x>X){P.x=X;P.vx=min(0,P.vx);}if(P.x<-X){P.x=-X;P.vx=max(0,P.vx);}if(P.z<.3){P.z=.3;P.vz=max(0,P.vz);}if(P.z>K.L-.3){P.z=K.L-.3;P.vz=min(0,P.vz);}
+  if(has&&S.clr&&isThree(P.x,P.z)){S.clr=0;ev(S,'clear',{i});}}
+/* 两个人不能穿过去：挤开，撞上去的那一下速度卸掉 */
+function bodies(S){const[p,q]=S.p,dx=q.x-p.x,dz=q.z-p.z,d=len(dx,dz);if(d>=K.BODY||abs(p.y-q.y)>1.3)return;const nx=d>1e-5?dx/d:1,nz=d>1e-5?dz/d:0,o=K.BODY-d,a=p.vx*nx+p.vz*nz,c=-(q.vx*nx+q.vz*nz),w=sat(.5+(max(0,a)-max(0,c))*.12);
+  p.x-=nx*o*w;p.z-=nz*o*w;q.x+=nx*o*(1-w);q.z+=nz*o*(1-w);if(a>0){p.vx-=nx*a;p.vz-=nz*a;}if(c>0){q.vx+=nx*c;q.vz+=nz*c;}if(a+c>3.4)ev(S,'bump',{v:a+c});}
+
+/* ── 出手 ── 绿区里空心；出了绿区就偏，偏多少看早晚差多少，进不进由球自己在筐上撞出来 */
+function launch(b,tx,tz,ap){const yA=max(b.y,K.RY)+ap;b.vy=sqrt(2*G*(yA-b.y));const t=(b.vy+sqrt(2*G*(yA-K.RY)))/G;b.vx=(tx-b.x)/t;b.vz=(tz-b.z)/t;}
+function shoot(S,i,h){const P=S.p[i],b=S.b,lay=P.a===A.LAY,e=P.tap?0:h-ideal(P),g=green(S,i),c=contest(S,i),q=held(S,i),r=rnd(S)-.5,r2=rnd(S)+rnd(S)-1;let er=max(0,abs(e)-g);if(P.tap)er=max(0,c-.22)*.16+rnd(S)*.022;
+  const d=len(q[0],q[2]-K.RZ)||1e-6,ux=-q[0]/d,uz=(K.RZ-q[2])/d,s=e<0?-1:1,al=er?s*(lay?.11:P.p3?.15:.13)+s*er*(P.p3?3:2.5)+(S.pred?0:r*(.05+.12*c)):S.pred?0:r*.03,sd=S.pred?0:er?r2*(.045+er*.8+.09*c):r2*.014;
+  Object.assign(b,{m:1,x:q[0],y:q[1],z:q[2],t:0,by:i,pts:P.p3?2:1,rim:0,bd:0,in:0,up:0,lt:i});launch(b,ux*al-uz*sd,K.RZ+uz*al+ux*sd,lay?.4:cl(.5+d*.14,.75,1.9));
+  act(P,A.AFTER);P.hd=-1;ev(S,'rel',{i,g:er?0:1,e:round(e*1000)/1000,c:round(c*100)/100,lay:lay?1:0,tap:P.tap});}
+
+/* ── 球 ── */
+function bounce(b,nx,ny,nz,pen,e,mu){b.x+=nx*pen;b.y+=ny*pen;b.z+=nz*pen;const vn=b.vx*nx+b.vy*ny+b.vz*nz;if(vn>=0)return 0;const tx=b.vx-vn*nx,ty=b.vy-vn*ny,tz=b.vz-vn*nz;b.vx=tx*mu-vn*e*nx;b.vy=ty*mu-vn*e*ny;b.vz=tz*mu-vn*e*nz;return-vn;}
+/* 走 1/240 秒；返回 1 表示这一小步坐实进球 */
+function sub(b,hit){const h=H/4,R=K.R,y0=b.y,x0=b.x,z0=b.z;let v;b.vy-=G*h;b.x+=b.vx*h;b.y+=b.vy*h;b.z+=b.vz*h;b.t+=h;
+  if(b.y>2.5&&b.y<4.2&&b.z<2.2&&abs(b.x)<1.1){const dx=b.x,dz=b.z-K.RZ,p=len(dx,dz);if(p>1e-6&&b.m!==3){const ex=dx-dx/p*K.RC,ey=b.y-3.041,ez=dz-dz/p*K.RC,l=sqrt(ex*ex+ey*ey+ez*ez),q=R+K.RB;if(l<q&&l>1e-7){v=bounce(b,ex/l,ey/l,ez/l,q-l,.5,.96);b.rim++;if(v>.25)hit?.('rim',v);}}
+    const cx=cl(b.x,-K.BX,K.BX),cy=cl(b.y,K.BY0,K.BY1),cz=cl(b.z,K.FACE-.05,K.FACE),ex=b.x-cx,ey=b.y-cy,ez=b.z-cz,l=sqrt(ex*ex+ey*ey+ez*ez);if(l<R&&l>1e-7){v=bounce(b,ex/l,ey/l,ez/l,R-l,.62,.95);b.bd++;if(v>.25)hit?.('board',v);}}
+  if((y0>K.RY)!==(b.y>K.RY)){const t=(y0-K.RY)/(y0-b.y||1e-9),r=len(mix(x0,b.x,t),mix(z0,b.z,t)-K.RZ);if(r<K.RIN){if(b.y<=K.RY){if(!b.up)b.in=1;}else if(b.in)b.in=0;else b.up=1;}}
+  if(b.in&&b.y<K.RY&&b.y>2.55){b.vx*=.965;b.vz*=.965;if(b.vy<-3.1)b.vy=-3.1;} // 网兜住：横向收住，往下落得慢一点
+  if(b.y<R){v=-b.vy;b.y=R;if(v>0){b.vy=v<.6?0:v*.73;b.vx*=.84;b.vz*=.84;if(v>.5)hit?.('floor',v);}else{b.vx*=.996;b.vz*=.996;}b.up=0;if(b.m!==3)b.in=0;}
+  return b.in&&b.m===1&&b.y<K.RY-.1?1:0;}
+/* 球会在哪儿落到够得着的高度：[x, z, 秒]。画落点圈和电脑跑位共用 */
+function land(S){const b={...S.b},top=b.y>2.1||b.vy>0;if(b.m===0)return null;if(b.m!==3)b.m=2;let t=0;for(;t<3;t+=H/4){sub(b);if(top&&b.vy<0&&b.y<1.95||b.y<=K.R+.01)break;}return[cl(b.x,-K.W,K.W),cl(b.z,0,K.L),t];}
+function gain(S,i){const b=S.b,P=S.p[i],own=i===S.off,air=b.y>1.7;Object.assign(b,{m:0,o:i,vx:0,vy:0,vz:0,rim:0,bd:0,in:0,up:0,lt:i});P.gt=.3;P.gy=cl(b.y-P.y,.3,2);P.dp=0;P.hd=-1;P.h=(b.x-P.x)*-P.fz+(b.z-P.z)*P.fx<0?-1:1;S.sc=own?max(S.sc,8):K.SHOT;S.off=i;S.clr=own?0:isThree(P.x,P.z)?0:1;ev(S,'get',{i,own:own?1:0,air:air?1:0,clr:S.clr});}
+function loose(b,vx,vy,vz,lt){Object.assign(b,{m:2,vx,vy,vz,t:0,in:0,up:0,rim:0,bd:0,lt});}
+/* 盖帽：跳起来的手掌碰得到球就算。球出手 0.34 秒之后（快到最高点）不再算，免得变成干扰球 */
+function block(S){const b=S.b;if(S.pred||b.m>1)return;const i=b.m===0?1-b.o:1-b.by,P=S.p[1-i],D=S.p[i];if(D.a!==A.JUMP||D.y<.1)return;if(b.m===0){if(!((P.a===A.SHOT||P.a===A.LAY)&&P.t>.24))return;}else if(b.m!==1||b.t>.34||b.rim)return;
+  const dx=b.x-D.x,dz=b.z-D.z,d=len(dx,dz)||1e-6,k=min(d,.42),hx=D.x+dx/d*k,hz=D.z+dz/d*k,hy=D.y+2.17;if(sqrt((b.x-hx)**2+(b.y-hy)**2*.8+(b.z-hz)**2)>(b.m===0?.12:.18))return;
+  const ox=P.x-D.x,oz=P.z-D.z,o=len(ox,oz)||1;loose(b,ox/o*2.6+(rnd(S)-.5)*3,1.2+rnd(S)*1.4,oz/o*2.6+(rnd(S)-.5)*3+.8,i);if(P.a!==A.AFTER)act(P,A.AFTER);P.hd=-1;ev(S,'block',{i});}
+/* 抢断：伸手的那一瞬间离球够近才有机会；球正弹在地上、对方在冲刺或刚变完向时更容易。对方已经起手就是打手犯规 */
+function steal(S,i){const D=S.p[i],P=S.p[1-i],b=S.b;if(S.pred||D.a!==A.STEAL||D.t<.1||D.t-H>=.1)return;if(b.m!==0||b.o!==1-i)return;const d=len(P.x-D.x,P.z-D.z);
+  if((P.a===A.SHOT||P.a===A.LAY)&&P.t>.08){if(d<1.15)foul(S,i);return;}
+  const hx=D.x+D.fx*.5,hz=D.z+D.fz*.5,q=len(b.x-hx,b.z-hz);if(q>.62||P.y>0||P.gt>.1){if(d<1.3)ev(S,'miss',{i});return;}
+  const sh=(D.x-P.x)*P.fx+(D.z-P.z)*P.fz<0?-.14:0,p=.35+(b.y<.5?.14:0)+(len(P.vx,P.vz)>4.8?.1:0)+(P.a===A.CROSS?.12:0)+sh-(q>.4?.1:0);
+  if(rnd(S)<p){const l=d||1;loose(b,(D.x-P.x)/l*1.5-D.fx*.6+(rnd(S)-.5)*1.6,1.7,(D.z-P.z)/l*1.5-D.fz*.6+(rnd(S)-.5)*1.6,i);b.y=max(b.y,.5);stun(P,.5);act(D,A.MOVE);ev(S,'steal',{i});}
+  else{stun(D,.34);ev(S,'miss',{i});}}
+function made(S){const b=S.b,i=b.by;b.m=3;if(S.pred)return;S.score[i]+=b.pts;ev(S,'made',{i,n:b.pts,sw:b.rim||b.bd?0:1,bk:b.bd&&!b.rim?1:0});if(won(S))over(S);else dead(S,1-i,2);}
+function ball(S){const b=S.b,hit=(k,v)=>ev(S,k,{v:round(v*10)/10});
+  if(b.m===0){const P=S.p[b.o];if(P.a===A.MOVE&&P.y<=0&&P.gt<=0||P.a===A.STUN){const u=P.dp;P.dp=(P.dp+H*(1.65+.13*len(P.vx,P.vz)))%1;if(u<.5&&P.dp>=.5)ev(S,'drib',{i:b.o,v:3+len(P.vx,P.vz)*.5});}else if(P.a===A.CROSS){P.dp=.0;if(P.t>=.11&&P.t-H<.11)ev(S,'drib',{i:b.o,v:4.5});}else P.dp=0;
+    const q=held(S,b.o);b.vx=(q[0]-b.x)/H;b.vy=(q[1]-b.y)/H;b.vz=(q[2]-b.z)/H;b.x=q[0];b.y=q[1];b.z=q[2];steal(S,1-b.o);if(b.m===0)block(S);return;}
+  for(let k=0;k<4;k++)if(sub(b,hit)){made(S);break;}
+  if(S.ph!==PH.LIVE||b.m===3)return;block(S);if(b.m===1&&b.y<2.7&&b.vy<0&&!b.in&&b.t>.3)b.m=2;
+  if(abs(b.x)>K.W+.12||b.z<-.1||b.z>K.L+.12)return turnover(S,1-b.lt,'oob');
+  /* 抢球：碰得着就是谁的；两个人都够得着时归离得近的 */
+  if(S.pred||b.m===1&&!b.rim&&!b.bd)return;let w=-1,wd=9;for(let i=0;i<2;i++){const P=S.p[i];if(P.a===A.STUN||P.a===A.AFTER&&b.t<.5||P.a===A.STEAL&&P.t<.1)continue;const j=P.a===A.JUMP,d=len(b.x-P.x,b.z-P.z);if(b.y<=P.y+(j?2.45:2.02)&&d<(j?.64:.55)&&d<wd&&!(b.m===1&&b.y>2.75)){w=i;wd=d;}}if(w>=0)gain(S,w);}
+
+/* ── 一步 ── */
+const IDLE={x:0,z:0,b:0};
+function step(S,I){S.n++;const b=S.b;if(S.ph===PH.OVER){for(const P of S.p){push(P,0,0,12);P.x+=P.vx*H;P.z+=P.vz*H;if(P.y>0){P.vy-=G*H;P.y=max(0,P.y+P.vy*H);}P.t+=H;}if(b.m)for(let k=0;k<4;k++)sub(b,(k,v)=>ev(S,k,{v}));return;}
+  if(S.ph===PH.CHECK){S.t-=H;const Q=spots(S.po,S.off);for(let i=0;i<2;i++){const P=S.p[i],O=S.p[1-i],k=.14;P.vx=(Q[i][0]-P.x)*k/H;P.vz=(Q[i][1]-P.z)*k/H;P.x+=P.vx*H;P.z+=P.vz*H;turn(P,i===S.off?-P.x:O.x-P.x,i===S.off?K.RZ-P.z:O.z-P.z,.25);P.pb=(I[i]||IDLE).b|0;P.t+=H;}
+    ball(S);if(S.t<=0&&!S.pred){S.ph=PH.LIVE;for(const P of S.p)P.vx=P.vz=0;ev(S,'go',{i:S.off});}return;}
+  if(S.ph===PH.DEAD){S.t-=H;const Q=spots(S.po+1,S.nx);for(let i=0;i<2;i++){const P=S.p[i],dx=Q[i][0]-P.x,dz=Q[i][1]-P.z,d=len(dx,dz);P.t+=H;P.pb=(I[i]||IDLE).b|0;if(P.y>0){P.vy-=G*H;P.y=max(0,P.y+P.vy*H);}else if(P.a!==A.STUN||P.t>P.sd)P.a=A.MOVE;const go=S.t<1.35&&d>.1&&P.y<=0?min(5.6,d*4):0;push(P,go?dx/d*go:0,go?dz/d*go:0,20);P.x+=P.vx*H;P.z+=P.vz*H;if(go>1)turn(P,dx,dz,.2);else if(go)turn(P,i===S.nx?-P.x:S.p[1-i].x-P.x,i===S.nx?K.RZ-P.z:S.p[1-i].z-P.z,.16);P.st=min(1,P.st+H*.12);}bodies(S);
+    /* 死球最后半秒把球传给下一个发球的人 */
+    if(S.t<.5){if(b.m!==4){b.sx=b.x;b.sy=b.y;b.sz=b.z;b.m=4;S.p[S.nx].a=A.MOVE;S.p[S.nx].dp=0;}const k=sat(1-S.t/.5),q=held(S,S.nx);b.x=mix(b.sx,q[0],k);b.z=mix(b.sz,q[2],k);b.y=mix(b.sy,q[1],k)+k*(1-k)*3.2;}
+    else if(b.m===0){const q=held(S,b.o);b.x=q[0];b.y=q[1];b.z=q[2];}else for(let k=0;k<4;k++)sub(b,(k,v)=>ev(S,k,{v:round(v*10)/10}));
+    if(S.t<=0&&!S.pred)check(S,S.nx);return;}
+  for(let i=0;i<2;i++)player(S,i,I[i]||IDLE);if(S.ph===PH.LIVE)bodies(S);ball(S);if(S.ph!==PH.LIVE||S.pred)return;
+  /* 计时：球在空中先等结果。平分就进入“下一球定胜负” */
+  if(!S.ot){S.clock=max(0,S.clock-H);if(S.clock<=0&&b.m!==1){if(S.score[0]!==S.score[1])return over(S);S.ot=1;ev(S,'ot',{});}}
+  if(b.m!==1){S.sc-=H;if(S.sc<=0)turnover(S,1-S.off,'clock');}}
+
+/* ── 网络 ── 状态压成一串数字；随机数种子不下发，客户端算不出抢断和偏差 */
+const r3=v=>round(v*1e3)/1e3,SF=['n','ph','t','clock','to','sc','ot','off','clr','po','nx','win'],PF=Object.keys(mkP()),BF=Object.keys(mkB());
+const snap=S=>{const o=SF.map(k=>r3(S[k]));o.push(S.score[0],S.score[1]);for(const P of S.p)for(const k of PF)o.push(r3(P[k]));for(const k of BF)o.push(r3(S.b[k]));return o;};
+const SN=SF.length+2+PF.length*2+BF.length;
+function unsnap(a){if(!Array.isArray(a)||a.length!==SN||!a.every(fin))return null;let k=0;const S={r:1,score:[0,0],p:[{},{}],b:{},ev:[],pred:true};for(const f of SF)S[f]=a[k++];S.score=[a[k++],a[k++]];for(const P of S.p)for(const f of PF)P[f]=a[k++];for(const f of BF)S.b[f]=a[k++];return S;}
+/* 输入校验：方向长度不超过 1，键位只有 3 个，时长不离谱。不合格返回 null */
+function clean(m){if(!m||!fin(m.x)||!fin(m.z)||abs(m.x)>1.01||abs(m.z)>1.01||m.x*m.x+m.z*m.z>1.05||!Number.isInteger(m.b)||m.b<0||m.b>7)return null;if(m.h!==undefined&&(!fin(m.h)||m.h<0||m.h>2))return null;return{x:m.x,z:m.z,b:m.b,h:m.h};}
+return{K,A,PH,H,mk,step,snap,unsnap,clean,held,green,contest,ideal,land,isThree,spots,rimD,sub};})();
+//SB-CORE-END
+export { SB_CORE };
+function bbInit(first = 0) { // 随机数种子只留在服务器，不进 game_state，也不进快照
+  return { S: SB_CORE.mk((Math.random() * 2 ** 31) | 0, { first }), first, timer: null, at: Date.now(), acc: 0, n: 0, sent: 0, ev: [],
+    seat: [0, 1].map(() => ({ q: [], cur: { x: 0, z: 0, b: 0 }, last: 0, ack: 0, since: 0, rt: 0, rn: 0 })) };
+}
+function bbClear(g) { if (g.bb?.timer) { clearInterval(g.bb.timer); g.bb.timer = null; } }
 function ppInit() {
   return { seq: 1, rally: 0, server: 0, hitter: 0, phase: 'serve', ball: null, point: null, hits: 0, timer: null };
 }
@@ -254,6 +447,7 @@ export class Party {
       }
       return;
     }
+    if (m.t === 'game_move' && m.kind === 'bb_in') return this.bbInput(p, m, now); // 斗牛输入自带限频，不占其他消息的间隔
     if (now - (this.lastAt.get(p.id) || 0) < MOVE_GAP) return;
     this.lastAt.set(p.id, now);
     switch (m.t) {
@@ -513,23 +707,26 @@ export class Party {
       turn: from.id, bl: null, // 台球：当前击球方 + 权威球局快照（客户端物理确定性模拟后上报，服务器校验回合与范围）
       bd: inv.game === 'badminton' ? bdInit() : null, // 羽毛球：回合状态机（见 bdMove）
       pp: inv.game === 'pingpong' ? ppInit() : null, // 乒乓球：回合状态机（见 ppMove）
+      bb: inv.game === 'basketball' ? bbInit() : null, // 篮球斗牛：服务器推进的整场比赛（见 bbTick）
     };
     this.games.set(g.id, g);
     this.inGame.set(g.a, g.id); this.inGame.set(g.b, g.id);
     this.gameBroadcast(g);
     if (g.game === 'pingpong') this.ppArmServe(g);
+    if (g.bb) this.bbRun(g);
   }
   gameState(g, extra = {}) {
     const name = id => this.players.get(id)?.name || '对方';
     const shooter = g.game === 'billiards' ? g.turn : g.kick % 2 === 0 ? g.a : g.b; // 轮流出手，邀请者先
     return {
       t: 'game_state', id: g.id, game: g.game, seed: g.seed, phase: g.done ? 'done' : 'aim', kick: g.kick,
-      kicksEach: g.game === 'basketball' ? BB_SPOTS.length : KICKS_EACH,
+      kicksEach: g.bb ? SB_CORE.K.TO : KICKS_EACH, // 斗牛里是先到几分
       shooter, keeper: shooter === g.a ? g.b : g.a, turn: g.turn,
-      spot: g.game === 'basketball' ? BB_SPOTS[Math.min(BB_SPOTS.length - 1, Math.floor(g.kick / 2))] : null,
       bl: g.bl, last: g.last, bd: g.bd ? bdSnap(g) : null, pp: g.pp ? ppSnap(g) : null,
+      bb: g.bb ? { s: SB_CORE.snap(g.bb.S) } : null,
       players: [g.a, g.b].map(id => ({ id, name: name(id), score: g.score[id] })),
       wall: wallOf(g.seed, g.kick),
+      ws: g.game === 'freekick' ? wallShape(g.seed, g.kick) : null, // 人墙形状（几个人、多远、缝在哪），每球都换
       winner: g.done ? (g.winnerId !== undefined ? g.winnerId
         : g.score[g.a] === g.score[g.b] ? 0 : g.score[g.a] > g.score[g.b] ? g.a : g.b) : null,
       ...extra,
@@ -556,11 +753,12 @@ export class Party {
       g.turn = g.a; g.bl = null; g.winnerId = undefined;
       if (g.game === 'badminton') { bdClear(g); g.bd = bdInit(); }
       if (g.game === 'pingpong') { ppClear(g); g.pp = ppInit(); this.ppArmServe(g); }
+      if (g.bb) { bbClear(g); g.bb = bbInit(1 - g.bb.first); this.bbRun(g); } // 再来一局换对方先攻
       return this.gameBroadcast(g);
     }
     if (g.done) return;
     if (g.game === 'billiards') return this.blMove(p, g, m);
-    if (g.game === 'basketball') return this.bbMove(p, g, m);
+    if (g.game === 'basketball') return; // 斗牛只认 bb_in，已在 handle 里分走
     if (g.game === 'badminton') return this.bdMove(p, g, m);
     if (g.game === 'pingpong') return this.ppMove(p, g, m);
     const shooter = g.kick % 2 === 0 ? g.a : g.b;
@@ -569,7 +767,7 @@ export class Party {
       if (![m.aim, m.curve].every(v => fin(v) && v >= -1.2 && v <= 1.2) ||
           ![m.power, m.height].every(v => fin(v) && v >= 0 && v <= 1.2)) return;
       g.shot = { aim: clamp(m.aim, -1.2, 1.2), curve: clamp(m.curve, -1.2, 1.2),
-                 power: clamp(m.power, 0, 1), height: clamp(m.height, 0, 1) };
+                 power: clamp(m.power, 0, 1), height: clamp(m.height, 0, 1.2) }; // 高度超过 0.93 就是打高，留着让双方看到同一条球路
     } else if (m.kind === 'keeper') {
       if (p.id === shooter || g.keeper) return;
       if (![m.x, m.dive].every(v => fin(v) && v >= -1.2 && v <= 1.2)) return;
@@ -580,10 +778,10 @@ export class Party {
       if (other) this.send(other, { t: 'game_wait', kick: g.kick });
       return;
     }
-    const wall = wallOf(g.seed, g.kick);
-    const result = resolveKick(g.shot, g.keeper, wall);
+    const wall = wallOf(g.seed, g.kick), ws = wallShape(g.seed, g.kick);
+    const result = resolveKick(g.shot, g.keeper, wall, ws);
     if (result === 'goal') g.score[shooter]++;
-    g.last = { kick: g.kick, shooter, result, shot: g.shot, keeper: g.keeper, wall };
+    g.last = { kick: g.kick, shooter, result, shot: g.shot, keeper: g.keeper, wall, ws };
     g.shot = g.keeper = null; g.kick++;
     if (g.kick >= KICKS_EACH * 2) g.done = true;
     this.gameBroadcast(g);
@@ -621,20 +819,50 @@ export class Party {
     }
     this.gameBroadcast(g);
   }
-  // 篮球双人：轮流投篮，投篮参数 {c 蓄力 0..1, aim -0.25..0.25} 广播，
-  // 双方用 BK.core.shoot 确定性模拟判进；made 由出手方上报、对方复演核对（朋友局口径）。
-  bbMove(p, g, m) {
-    if (m.kind !== 'bb_shot') return;
-    const shooter = g.kick % 2 === 0 ? g.a : g.b;
-    if (p.id !== shooter) return; // 回合校验
-    if (!fin(m.c) || m.c < 0 || m.c > 1 || !fin(m.aim) || m.aim < -0.25 || m.aim > 0.25) return;
-    const spot = BB_SPOTS[Math.floor(g.kick / 2)];
-    const made = m.made === true;
-    if (made) g.score[p.id] += BB_POINTS[spot] || 2;
-    g.last = { kick: g.kick, shooter: p.id, spot, c: m.c, aim: m.aim, made };
-    g.kick++;
-    if (g.kick >= BB_SPOTS.length * 2) g.done = true;
+  // 篮球斗牛：服务器权威模拟。客户端只报摇杆和按键，走位、命中、盖帽、抢断、篮板、计时全在这里算；
+  // 客户端用同一份 SB_CORE 先走一步（预测），收到快照再对齐。断线、退出、再来一局走通用流程。
+  bbInput(p, m, now) {
+    const g = this.games.get(this.inGame.get(p.id)), B = g?.bb;
+    if (!B || g.done) return;
+    const s = B.seat[p.id === g.a ? 0 : 1];
+    if (now - s.rt >= 1000) { s.rt = now; s.rn = 0; }
+    if (++s.rn > BB_RATE || s.q.length >= BB_QUEUE) return;
+    const I = SB_CORE.clean(m);
+    if (!I || !Number.isInteger(m.q) || m.q <= s.last || m.q > 1e9) return; // 步号只增不减，重放和乱序的不收
+    s.last = m.q; s.q.push({ x: I.x, z: I.z, b: I.b, h: I.h, q: m.q });
+  }
+  bbRun(g) {
+    bbClear(g); g.bb.at = Date.now();
+    g.bb.timer = setInterval(() => this.bbTick(g), BB_TICK); g.bb.timer.unref?.();
+  }
+  bbTick(g, now = Date.now()) {
+    const B = g.bb, S = B.S, H = SB_CORE.H * 1000, idle = { x: 0, z: 0, b: 0 };
+    if (this.games.get(g.id) !== g || g.done) return bbClear(g);
+    B.acc = clamp(B.acc + now - B.at, 0, 250); B.at = now; // 服务器卡住也最多补 250 毫秒，不会一下子狂追
+    while (B.acc >= H && S.ph !== SB_CORE.PH.OVER) {
+      B.acc -= H; B.n++;
+      SB_CORE.step(S, B.seat.map(s => {
+        const n = s.q.shift();
+        if (n) { s.cur = { x: n.x, z: n.z, b: n.b }; s.ack = n.q; s.since = 0; return n; }
+        return ++s.since > BB_STALE ? idle : s.cur;
+      }));
+      for (const e of S.ev) if (!BB_COSMETIC.has(e.k) && B.ev.length < 24) B.ev.push(e);
+      S.ev.length = 0;
+    }
+    const over = S.ph === SB_CORE.PH.OVER, changed = g.score[g.a] !== S.score[0] || g.score[g.b] !== S.score[1];
+    if (B.n - B.sent >= BB_SYNC || changed || over) this.bbSync(g);
+    g.kick = S.po;
+    if (!changed && !over) return;
+    g.score[g.a] = S.score[0]; g.score[g.b] = S.score[1];
+    if (over) { g.done = true; g.winnerId = S.win === 0 ? g.a : S.win === 1 ? g.b : 0; bbClear(g); }
     this.gameBroadcast(g);
+  }
+  bbSync(g) {
+    const B = g.bb, s = SB_CORE.snap(B.S), e = B.ev; B.ev = []; B.sent = B.n;
+    [g.a, g.b].forEach((id, i) => {
+      const q = this.players.get(id), me = B.seat[i], o = B.seat[1 - i].cur;
+      if (q) this.send(q, { t: 'game_sync', id: g.id, s, a: [me.ack, me.since], o: [o.x, o.z, o.b], e });
+    });
   }
   // 羽毛球双人：服务器权威状态机。击球方上报滑动参数 {dx,power,timing}，
   // 服务器用 badminton.mjs 核心算落点/判定广播；接球方须在窗口内回球，
@@ -754,7 +982,7 @@ export class Party {
     this.invites.delete(p.id);
     for (const [to, inv] of this.invites) if (inv.from === p.id) this.invites.delete(to);
     if (!g) return;
-    bdClear(g); ppClear(g);
+    bdClear(g); ppClear(g); bbClear(g);
     this.games.delete(g.id);
     this.inGame.delete(g.a); this.inGame.delete(g.b);
     const otherId = p.id === g.a ? g.b : g.a;
